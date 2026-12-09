@@ -1,11 +1,14 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 import difflib
 from email.message import EmailMessage
 import gc
 import json
+import queue
 import re
 import smtplib
+import threading
 import time
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -163,11 +166,20 @@ ADMIN_STAGES = [
     STATUS_SUBMITTED,
 ]
 
-BATCH_SIZE = 5  # Kept at 5 to prevent omission hallucinations
+# Word-budget batching settings
+TARGET_TRANS_WORDS = 1200
+MAX_TRANS_PARAS = 20
+TARGET_REVIEW_WORDS = 700
+MAX_REVIEW_PARAS = 10
+
 MAX_RETRIES_PER_MODEL = 3
 BASE_BACKOFF_SECONDS = 2.0
 MAX_BACKOFF_SECONDS = 15.0
 RETRYABLE_KEYWORDS = ("503", "500", "high demand", "429", "timeout", "quota", "resource_exhausted")
+
+# Thread-safe cache of models that reject thinking_config so we never repeat a 400 error
+_THINKING_LOCK = threading.Lock()
+_MODELS_NO_THINKING = set()
 
 # ==========================================
 # 2. GOOGLE SERVICES & SYSTEM EMAILS
@@ -432,7 +444,7 @@ def extract_id_from_url(url):
 
 
 # ==========================================
-# 3. AI ENGINE, SESSIONS & DOCUMENT HANDLERS
+# 3. AI ENGINE, MICRO-GLOSSARY, SESSIONS & DRIVE HANDLERS
 # ==========================================
 safety_settings = []
 if GENAI_AVAILABLE:
@@ -454,7 +466,7 @@ def get_api_key_list():
     return []
 
 def get_next_api_key():
-    """Deterministic round-robin rotation across independent project API keys."""
+    """Deterministic round-robin rotation across independent project API keys (main thread only)."""
     keys = get_api_key_list()
     if not keys:
         return None
@@ -462,25 +474,15 @@ def get_next_api_key():
     st.session_state["gemini_key_cursor"] = (idx + 1) % len(keys)
     return keys[idx]
 
-def get_gemini_client(api_key=None):
-    if not GENAI_AVAILABLE:
-        return None
-    chosen = api_key if api_key else get_next_api_key()
-    if not chosen:
-        return None
-    return genai.Client(api_key=chosen)
-
-class TranslationResult(BaseModel):
+class LeanTranslationResult(BaseModel):
     arabic_translation: str = Field(description="The finalized Arabic translation")
-    glossary_notes: str = Field(description="List of exact glossary terms applied with explanations, or 'None'")
 
-class TranslationBatchItem(BaseModel):
+class LeanTranslationBatchItem(BaseModel):
     id: int
     arabic_translation: str
-    glossary_notes: str
 
-class TranslationBatchResult(BaseModel):
-    items: list[TranslationBatchItem]
+class LeanTranslationBatchResult(BaseModel):
+    items: list[LeanTranslationBatchItem]
 
 class ReviewResult(BaseModel):
     status: str = Field(description="Must be 'perfect', 'minor_edits', or 'major_rewrite'")
@@ -522,6 +524,58 @@ def get_fallback_models():
         models = ["gemini-2.5-flash", "gemini-1.5-flash"]
     return models
 
+@st.cache_data(ttl=3600)
+def fetch_glossary_pairs():
+    """Returns list of (english_term, arabic_term) sorted longest-first for precise micro-glossary matching."""
+    try:
+        res = sheets_service.spreadsheets().values().get(spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=GLOSSARY_DATA_RANGE).execute()
+        vals = res.get("values", [])
+        pairs = []
+        seen = set()
+        for row in vals:
+            if len(row) >= 2 and row[0].strip() and row[1].strip():
+                en = row[0].strip()
+                ar = row[1].strip()
+                if en.lower() == "english":
+                    continue
+                key = en.lower()
+                if key not in seen:
+                    seen.add(key)
+                    pairs.append((en, ar))
+        pairs.sort(key=lambda x: len(x[0]), reverse=True)
+        return pairs
+    except Exception:
+        return []
+
+def _term_in_text(en_term: str, text_lower: str) -> bool:
+    t = en_term.strip().lower()
+    if not t:
+        return False
+    if len(t) > 3 and t.endswith("y"):
+        stem = re.escape(t[:-1])
+        pattern = rf"(?<!\w){stem}(?:y|ies|ied)(?!\w)"
+    else:
+        pattern = rf"(?<!\w){re.escape(t)}(?:s|es|ed|ing|'s)?(?!\w)"
+    return bool(re.search(pattern, text_lower))
+
+def filter_glossary_pairs(text: str, glossary_pairs):
+    if not text or not glossary_pairs:
+        return []
+    text_lower = text.lower()
+    return [(en, ar) for en, ar in glossary_pairs if _term_in_text(en, text_lower)]
+
+def format_micro_glossary(text: str, glossary_pairs) -> str:
+    matched = filter_glossary_pairs(text, glossary_pairs)
+    if not matched:
+        return "None for this excerpt."
+    return "\n".join([f"- {en} -> {ar}" for en, ar in matched])
+
+def compute_local_glossary_notes(english_text: str, glossary_pairs) -> str:
+    matched = filter_glossary_pairs(english_text, glossary_pairs)
+    if not matched:
+        return "None"
+    return " | ".join([f"{en} -> {ar}" for en, ar in matched])
+
 def is_segment_complete(seg):
     if not isinstance(seg, dict):
         return False
@@ -534,6 +588,31 @@ def is_segment_complete(seg):
     if eng and eng != "[MISSING ENGLISH SOURCE]" and re.search(r"[a-zA-Z]", eng):
         return bool(re.search(r"[\u0600-\u06FF]", ar))
     return True
+
+def _looks_truncated(english_text: str, arabic_text: str) -> bool:
+    """Length-ratio guard: flags long English paragraphs (>40 words) whose Arabic translation looks summarized."""
+    en_words = len(re.findall(r"[a-zA-Z]+", english_text or ""))
+    if en_words < 40:
+        return False
+    ar_words = len(re.findall(r"[\u0600-\u06FF]+", arabic_text or ""))
+    return ar_words < int(en_words * 0.45)
+
+def build_word_budget_batches(items, text_getter, max_words=TARGET_TRANS_WORDS, max_items=MAX_TRANS_PARAS):
+    batches = []
+    current_batch = []
+    current_words = 0
+    for item in items:
+        wc = len(str(text_getter(item)).split())
+        if current_batch and (current_words + wc > max_words or len(current_batch) >= max_items):
+            batches.append(current_batch)
+            current_batch = [item]
+            current_words = wc
+        else:
+            current_batch.append(item)
+            current_words += wc
+    if current_batch:
+        batches.append(current_batch)
+    return batches
 
 def parse_session_payload(saved_json):
     """Backwards-compatible session parser supporting both tagged dicts and legacy lists."""
@@ -628,7 +707,7 @@ def is_session_actively_locked(file_id: str, ignore_email: str = ""):
     return False, ""
 
 def ensure_session_row_for_admin(file_id: str):
-    """Allocates or locates a Sessions row for admin pre-warming without locking it."""
+    """Allocates or locates a Sessions row for admin pre-warming without locking it (main thread only)."""
     sessions = fetch_sessions_map()
     if file_id in sessions:
         info = sessions[file_id]
@@ -764,23 +843,6 @@ def release_document_lock(row_index):
     except Exception:
         pass
 
-@st.cache_data(ttl=3600)
-def fetch_glossary():
-    try:
-        res = sheets_service.spreadsheets().values().get(spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=GLOSSARY_DATA_RANGE).execute()
-        vals = res.get("values", [])
-        glos_lines = []
-        count = 0
-        for row in vals:
-            if len(row) >= 2 and row[0].strip() and row[1].strip():
-                if row[0].strip().lower() == "english":
-                    continue
-                glos_lines.append(f"- {row[0].strip()} -> {row[1].strip()}")
-                count += 1
-        return "\n".join(glos_lines), count
-    except Exception:
-        return "", 0
-
 def generate_html_diff(original, suggested):
     if not original or original.startswith("[MISSING"):
         return ("<div dir='rtl' style='text-align: right; color: #0369a1; background-color: #e0f2fe; padding: 10px; border-radius: 5px; font-family: \"Cairo\";'>✨ Initial AI Draft</div>")
@@ -802,34 +864,68 @@ def _is_retryable(err_str):
     return any(kw.lower() in err_str.lower() for kw in RETRYABLE_KEYWORDS)
 
 def _backoff_sleep(attempt):
-    num_keys = len(get_api_key_list())
-    if attempt == 0 and num_keys > 1:
-        time.sleep(0.8)
-    else:
-        time.sleep(min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_BACKOFF_SECONDS))
+    time.sleep(min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_BACKOFF_SECONDS))
 
-def _call_gemini(model_name, prompt, schema_type):
-    client = get_gemini_client()
-    if not client:
-        raise ValueError("No Gemini API keys configured in Streamlit Secrets.")
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=schema_type,
-            safety_settings=safety_settings,
-            temperature=0.2,
-        ),
-    )
-    clean_text = response.text.replace("```json", "").replace("```", "").strip()
+def _record_error(msg, error_sink=None):
+    if error_sink is not None:
+        error_sink.append(msg)
+    else:
+        st.session_state["last_ai_error"] = msg
+
+def _clear_error(error_sink=None):
+    if error_sink is None:
+        st.session_state["last_ai_error"] = ""
+
+def _call_gemini(model_name, prompt, schema_type, api_key):
+    """Thread-safe Gemini call with Safe Thinking Off and automatic 400 fallback."""
+    if not GENAI_AVAILABLE or not api_key:
+        raise ValueError("No Gemini API key available.")
+    client = genai.Client(api_key=api_key)
+
+    base_kwargs = {
+        "response_mime_type": "application/json",
+        "response_schema": schema_type,
+        "safety_settings": safety_settings,
+        "temperature": 0.2,
+    }
+
+    with _THINKING_LOCK:
+        try_thinking_off = ("2.5" in model_name) and (model_name not in _MODELS_NO_THINKING)
+
+    response = None
+    if try_thinking_off:
+        try:
+            cfg = types.GenerateContentConfig(
+                **base_kwargs,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            )
+            response = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
+        except Exception as e:
+            err_low = str(e).lower()
+            if any(tok in err_low for tok in ("thinking", "invalid_argument", "400", "not supported", "budget")):
+                with _THINKING_LOCK:
+                    _MODELS_NO_THINKING.add(model_name)
+                response = None
+            else:
+                raise
+
+    if response is None:
+        cfg = types.GenerateContentConfig(**base_kwargs)
+        response = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
+
+    clean_text = (response.text or "").replace("```json", "").replace("```", "").strip()
     match = re.search(r"\{.*\}", clean_text, re.DOTALL)
     if match:
         clean_text = match.group(0)
     return json.loads(clean_text)
 
-# --- RECOVERY FELLOWSHIP LITERARY PROMPTS (PRESERVED VERBATIM) ---
-def translate_with_ai(english: str, glossary_text: str):
+# --- RECOVERY FELLOWSHIP LITERARY PROMPTS (VERBATIM CORE + MICRO-GLOSSARY) ---
+def translate_with_ai(english: str, glossary_pairs, models=None, api_key=None, error_sink=None):
+    models = models or get_fallback_models()
+    chosen_key = api_key or get_next_api_key()
+    micro_glossary = format_micro_glossary(english, glossary_pairs)
+    local_notes = compute_local_glossary_notes(english, glossary_pairs)
+
     prompt = f"""You are a master literary and technical translator between Arabic and English, endowed with deep bilingual erudition and extensive literary appreciation in both tongues. Above all, you possess profound, specialized expertise in the culture, ethos, and literature of 12-Step recovery fellowships.
 
 YOUR IDENTITY & PHILOSOPHY:
@@ -840,33 +936,36 @@ YOUR IDENTITY & PHILOSOPHY:
 MANDATORY GLOSSARY ENFORCEMENT:
 - You treat the provided recovery glossary as inviolable dogma.
 - Whenever an English recovery term matches the glossary, you MUST use the exact Arabic term provided. Never substitute it with synonyms.
-- Document every matched term transparently in 'glossary_notes'.
 
 CRITICAL DIRECTIVE: You are strictly forbidden from summarizing, condensing, or skipping any text. You must translate every single sentence comprehensively. If a paragraph is long, process it line-by-line to ensure zero data loss.
 
-OFFICIAL GLOSSARY:
-{glossary_text}
+OFFICIAL GLOSSARY (MATCHED FOR THIS TEXT):
+{micro_glossary}
 
 Translate:
 English Source: "{english}"
 """
-    for model_name in get_fallback_models():
+    for model_name in models:
         for attempt in range(MAX_RETRIES_PER_MODEL):
             try:
-                parsed = _call_gemini(model_name, prompt, TranslationResult)
+                parsed = _call_gemini(model_name, prompt, LeanTranslationResult, api_key=chosen_key)
                 ar_out = parsed.get("arabic_translation", "")
                 if ar_out.strip():
-                    st.session_state["last_ai_error"] = ""
-                    return {"arabic_translation": ar_out, "glossary_notes": parsed.get("glossary_notes", "")}
+                    _clear_error(error_sink)
+                    return {"arabic_translation": ar_out, "glossary_notes": local_notes, "model_used": model_name}
             except Exception as e:
-                st.session_state["last_ai_error"] = f"[{model_name}] {e}"
+                _record_error(f"[{model_name}] {e}", error_sink)
                 if _is_retryable(str(e)):
                     _backoff_sleep(attempt)
                 else:
                     break
-    return {"arabic_translation": "", "glossary_notes": "⚠ Error"}
+    return {"arabic_translation": "", "glossary_notes": "⚠ Error", "model_used": ""}
 
-def review_with_ai(english: str, arabic: str, glossary_text: str):
+def review_with_ai(english: str, arabic: str, glossary_pairs, models=None, api_key=None, error_sink=None):
+    models = models or get_fallback_models()
+    chosen_key = api_key or get_next_api_key()
+    micro_glossary = format_micro_glossary(english, glossary_pairs)
+
     prompt = f"""You are a senior bilingual literary editor and a renowned 12-Step recovery literature specialist. You master the rhetoric of both Arabic and English, with acute sensitivity to fellowship semantics.
 
 YOUR EDITORIAL CRITERIA:
@@ -876,37 +975,43 @@ YOUR EDITORIAL CRITERIA:
 
 CRITICAL DIRECTIVE: You are strictly forbidden from summarizing, condensing, or skipping any text. You must review and reconstruct every single sentence comprehensively to ensure zero data loss.
 
-OFFICIAL GLOSSARY:
-{glossary_text}
+OFFICIAL GLOSSARY (MATCHED FOR THIS TEXT):
+{micro_glossary}
 
 Review this pair:
 English Source: "{english}"
 Original Arabic: "{arabic}"
 """
-    for model_name in get_fallback_models():
+    for model_name in models:
         for attempt in range(MAX_RETRIES_PER_MODEL):
             try:
-                parsed = _call_gemini(model_name, prompt, ReviewResult)
+                parsed = _call_gemini(model_name, prompt, ReviewResult, api_key=chosen_key)
                 sug_out = parsed.get("suggested_arabic", "")
                 if sug_out.strip():
-                    st.session_state["last_ai_error"] = ""
+                    _clear_error(error_sink)
                     return {"status": parsed.get("status", "minor_edits"), "suggested_arabic": sug_out, "reasoning": parsed.get("reasoning", "")}
             except Exception as e:
-                st.session_state["last_ai_error"] = f"[{model_name}] {e}"
+                _record_error(f"[{model_name}] {e}", error_sink)
                 if _is_retryable(str(e)):
                     _backoff_sleep(attempt)
                 else:
                     break
     return {"status": "major_rewrite", "suggested_arabic": arabic, "reasoning": "⚠ Error"}
 
-def translate_batch_with_fallback(batch_segments, glossary_text):
-    if not GENAI_AVAILABLE or not get_api_key_list():
-        st.session_state["last_ai_error"] = "Google GenAI SDK missing or GEMINI_API_KEYS not configured."
+def translate_batch_with_fallback(batch_segments, glossary_pairs, models=None, api_key=None, error_sink=None):
+    models = models or get_fallback_models()
+    chosen_key = api_key or get_next_api_key()
+    if not GENAI_AVAILABLE or not chosen_key:
+        _record_error("Google GenAI SDK missing or GEMINI_API_KEYS not configured.", error_sink)
         return [
-            {"id": s.get("id", 0), **translate_with_ai(s.get("english", ""), glossary_text)}
+            {"id": s.get("id", 0), **translate_with_ai(s.get("english", ""), glossary_pairs, models, chosen_key, error_sink)}
             for s in batch_segments
         ]
+
+    combined_eng = "\n".join([s.get("english", "") for s in batch_segments])
+    micro_glossary = format_micro_glossary(combined_eng, glossary_pairs)
     input_payload = "\n\n".join([f"ID: {s.get('id', 0)}\nText: {s.get('english', '')}" for s in batch_segments])
+
     prompt = f"""You are a master literary and technical translator between Arabic and English, endowed with deep bilingual erudition. Above all, you possess profound, specialized expertise in the culture, ethos, and literature of 12-Step recovery fellowships.
 
 YOUR IDENTITY & PHILOSOPHY:
@@ -917,53 +1022,79 @@ YOUR IDENTITY & PHILOSOPHY:
 MANDATORY GLOSSARY ENFORCEMENT:
 - You treat the provided recovery glossary as inviolable dogma.
 - Whenever an English recovery term matches the glossary, you MUST use the exact Arabic term provided. Never substitute it with synonyms.
-- In 'glossary_notes', explicitly list every glossary term matched and applied (e.g., "recovery -> تعافي"). If none, write "None".
 
 CRITICAL DIRECTIVE: You are strictly forbidden from summarizing, condensing, or skipping any text. You must translate every single sentence comprehensively. If a paragraph is long, process it line-by-line to ensure zero data loss.
 
-OFFICIAL GLOSSARY:
-{glossary_text}
+OFFICIAL GLOSSARY (MATCHED FOR THIS BATCH):
+{micro_glossary}
 
 Segments to Translate:
 {input_payload}"""
+
     by_id = {}
-    for model_name in get_fallback_models():
+    used_model = ""
+    for model_name in models:
         for attempt in range(2):
             try:
-                parsed = _call_gemini(model_name, prompt, TranslationBatchResult)
+                parsed = _call_gemini(model_name, prompt, LeanTranslationBatchResult, api_key=chosen_key)
                 items = parsed.get("items", [])
                 for item in items:
                     item_id = int(item.get("id", -1))
-                    if item.get("arabic_translation", "").strip():
-                        by_id[item_id] = item
+                    ar_val = item.get("arabic_translation", "").strip()
+                    if ar_val:
+                        by_id[item_id] = ar_val
                 if len(by_id) == len(batch_segments):
-                    st.session_state["last_ai_error"] = ""
-                    return [by_id[int(s.get("id", 0))] for s in batch_segments]
+                    used_model = model_name
+                    _clear_error(error_sink)
+                    break
             except Exception as e:
-                st.session_state["last_ai_error"] = f"[{model_name}] {e}"
+                _record_error(f"[{model_name}] {e}", error_sink)
                 if _is_retryable(str(e)):
                     _backoff_sleep(attempt)
                 else:
                     break
+        if len(by_id) == len(batch_segments):
+            break
 
     results = []
     for s in batch_segments:
         seg_id = int(s.get("id", 0))
-        if seg_id in by_id:
-            results.append(by_id[seg_id])
-        else:
-            res = translate_with_ai(s.get("english", ""), glossary_text)
-            results.append({"id": seg_id, "arabic_translation": res.get("arabic_translation", ""), "glossary_notes": res.get("glossary_notes", "")})
+        eng_text = s.get("english", "")
+        local_notes = compute_local_glossary_notes(eng_text, glossary_pairs)
+        ar_val = by_id.get(seg_id, "")
+
+        # Length-ratio guard + missing segment recovery
+        if not ar_val or _looks_truncated(eng_text, ar_val):
+            res = translate_with_ai(eng_text, glossary_pairs, models, chosen_key, error_sink)
+            retry_ar = res.get("arabic_translation", "").strip()
+            if len(retry_ar) > len(ar_val):
+                ar_val = retry_ar
+                used_model = res.get("model_used", used_model)
+            if not ar_val:
+                local_notes = "⚠ Error"
+
+        results.append({
+            "id": seg_id,
+            "arabic_translation": ar_val,
+            "glossary_notes": local_notes,
+            "model_used": used_model,
+        })
     return results
 
-def review_batch_with_fallback(batch_segments, glossary_text):
-    if not GENAI_AVAILABLE or not get_api_key_list():
-        st.session_state["last_ai_error"] = "Google GenAI SDK missing or GEMINI_API_KEYS not configured."
+def review_batch_with_fallback(batch_segments, glossary_pairs, models=None, api_key=None, error_sink=None):
+    models = models or get_fallback_models()
+    chosen_key = api_key or get_next_api_key()
+    if not GENAI_AVAILABLE or not chosen_key:
+        _record_error("Google GenAI SDK missing or GEMINI_API_KEYS not configured.", error_sink)
         return [
-            {"id": s.get("id", 0), **review_with_ai(s.get("english", ""), s.get("arabic", ""), glossary_text)}
+            {"id": s.get("id", 0), **review_with_ai(s.get("english", ""), s.get("arabic", ""), glossary_pairs, models, chosen_key, error_sink)}
             for s in batch_segments
         ]
+
+    combined_eng = "\n".join([s.get("english", "") for s in batch_segments])
+    micro_glossary = format_micro_glossary(combined_eng, glossary_pairs)
     input_payload = "\n\n".join([f"ID: {s.get('id', 0)}\nEnglish: {s.get('english', '')}\nArabic: {s.get('arabic', '')}" for s in batch_segments])
+
     prompt = f"""You are a senior bilingual literary editor and a renowned 12-Step recovery literature specialist. You master the rhetoric of both Arabic and English, with acute sensitivity to fellowship semantics.
 
 YOUR EDITORIAL CRITERIA FOR THIS BATCH:
@@ -974,26 +1105,27 @@ YOUR EDITORIAL CRITERIA FOR THIS BATCH:
 
 CRITICAL DIRECTIVE: You are strictly forbidden from summarizing, condensing, or skipping any text. You must review and reconstruct every single sentence comprehensively to ensure zero data loss.
 
-OFFICIAL GLOSSARY:
-{glossary_text}
+OFFICIAL GLOSSARY (MATCHED FOR THIS BATCH):
+{micro_glossary}
 
 Pairs to Review:
 {input_payload}"""
+
     by_id = {}
-    for model_name in get_fallback_models():
+    for model_name in models:
         for attempt in range(2):
             try:
-                parsed = _call_gemini(model_name, prompt, ReviewBatchResult)
+                parsed = _call_gemini(model_name, prompt, ReviewBatchResult, api_key=chosen_key)
                 items = parsed.get("items", [])
                 for item in items:
                     item_id = int(item.get("id", -1))
                     if item.get("suggested_arabic", "").strip():
                         by_id[item_id] = item
                 if len(by_id) == len(batch_segments):
-                    st.session_state["last_ai_error"] = ""
+                    _clear_error(error_sink)
                     return [by_id[int(s.get("id", 0))] for s in batch_segments]
             except Exception as e:
-                st.session_state["last_ai_error"] = f"[{model_name}] {e}"
+                _record_error(f"[{model_name}] {e}", error_sink)
                 if _is_retryable(str(e)):
                     _backoff_sleep(attempt)
                 else:
@@ -1005,7 +1137,7 @@ Pairs to Review:
         if seg_id in by_id:
             results.append(by_id[seg_id])
         else:
-            res = review_with_ai(s.get("english", ""), s.get("arabic", ""), glossary_text)
+            res = review_with_ai(s.get("english", ""), s.get("arabic", ""), glossary_pairs, models, chosen_key, error_sink)
             results.append({"id": seg_id, "status": res.get("status", "minor_edits"), "suggested_arabic": res.get("suggested_arabic", ""), "reasoning": res.get("reasoning", "")})
     return results
 
@@ -1148,6 +1280,28 @@ def smart_align(paras):
         })
     return segments
 
+def import_existing_drive_translation(paras, glossary_pairs):
+    """Imports a Google Doc that already has Arabic text inside Drive without calling AI or overwriting it."""
+    aligned = smart_align(paras)
+    imported = []
+    for seg in aligned:
+        ar_txt = seg.get("arabic", "")
+        if ar_txt == "[MISSING ARABIC TRANSLATION]":
+            ar_txt = ""
+        eng_txt = seg.get("english", "")
+        imported.append({
+            "id": seg["id"],
+            "english": eng_txt,
+            "en_start": seg.get("en_start"),
+            "ar_start": seg.get("ar_start"),
+            "ar_end": seg.get("ar_end"),
+            "arabic_translation": ar_txt,
+            "glossary_notes": compute_local_glossary_notes(eng_txt, glossary_pairs),
+            "user_arabic": ar_txt,
+            "is_approved": False,
+        })
+    return imported
+
 def push_to_drive_translator(file_id, finalized_data):
     try:
         docs_svc, _, _ = get_google_services()
@@ -1176,8 +1330,6 @@ def push_to_drive_reviewer(file_id, finalized_data):
             key=lambda x: x["ar_start"],
             reverse=True,
         )
-        # If the document had no pre-existing Arabic paragraphs in Drive (e.g., Admin moved or GAS escalated),
-        # insert the full approved Arabic translation at the top of the Google Doc.
         if not valid_edits:
             return push_to_drive_translator(file_id, finalized_data)
 
@@ -1201,33 +1353,113 @@ def push_to_drive_reviewer(file_id, finalized_data):
     except Exception as e:
         return False, str(e)
 
-# --- REUSABLE SEQUENTIAL AI PIPELINES (USED BY BOTH ADMIN PRE-WARM & VOLUNTEER WORKSPACE) ---
-def run_translator_ai_pipeline(paras, glossary_data, progress_bar=None):
-    processed_results = []
-    batches = [paras[i: i + BATCH_SIZE] for i in range(0, len(paras), BATCH_SIZE)]
-    for idx, batch in enumerate(batches):
-        batch_payload = [{"id": j + 1, "english": p.get("text", "")} for j, p in enumerate(batch)]
-        ai_results = translate_batch_with_fallback(batch_payload, glossary_data)
+# --- FAST WORD-BUDGET AI PIPELINES (PARALLEL ACROSS INDEPENDENT KEYS) ---
+def run_translator_ai_pipeline(paras, glossary_pairs, models=None, api_keys=None, pinned_api_key=None, progress_bar=None, error_sink=None):
+    """Translates paragraphs using word-budget chunking, micro-glossary, and 1-key-per-worker parallelism."""
+    # Safety check: if the Google Doc ALREADY contains Arabic text in Drive, import it without re-translating
+    has_arabic_in_drive = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+    if has_arabic_in_drive:
+        imported = import_existing_drive_translation(paras, glossary_pairs)
+        if progress_bar is not None:
+            progress_bar.progress(1.0)
+        return imported, "Imported from Drive"
+
+    models = models or get_fallback_models()
+    indexed_paras = [{"id": idx + 1, "text": p.get("text", ""), "start": p.get("start")} for idx, p in enumerate(paras)]
+    batches = build_word_budget_batches(indexed_paras, lambda x: x["text"], TARGET_TRANS_WORDS, MAX_TRANS_PARAS)
+    if not batches:
+        return [], ""
+
+    def _process_one_batch(batch, key_to_use):
+        payload = [{"id": p["id"], "english": p["text"]} for p in batch]
+        ai_results = translate_batch_with_fallback(payload, glossary_pairs, models=models, api_key=key_to_use, error_sink=error_sink)
         res_by_id = {int(r.get("id", -1)): r for r in ai_results}
-        for j, p in enumerate(batch):
-            local_id = j + 1
-            ai_res = res_by_id.get(local_id, {})
+        out = []
+        used_m = ""
+        for p in batch:
+            ai_res = res_by_id.get(p["id"], {})
             ar_txt = ai_res.get("arabic_translation", "")
-            processed_results.append({
-                "id": local_id + (idx * BATCH_SIZE),
-                "english": p.get("text", ""),
-                "en_start": p.get("start"),
+            if ai_res.get("model_used"):
+                used_m = ai_res["model_used"]
+            out.append({
+                "id": p["id"],
+                "english": p["text"],
+                "en_start": p["start"],
                 "arabic_translation": ar_txt,
                 "glossary_notes": ai_res.get("glossary_notes", ""),
                 "user_arabic": ar_txt,
                 "is_approved": False,
             })
-        if progress_bar is not None and batches:
-            progress_bar.progress((idx + 1) / len(batches))
-    return processed_results
+        return out, used_m
 
-def run_reviewer_ai_pipeline(paras, glossary_data, existing_trans_segments=None, progress_bar=None):
-    processed_results = []
+    # If called from a multi-article worker (already parallel across articles), run sequentially on the pinned key
+    if pinned_api_key:
+        processed_results = []
+        model_used = ""
+        for idx, batch in enumerate(batches):
+            out, m = _process_one_batch(batch, pinned_api_key)
+            processed_results.extend(out)
+            if m:
+                model_used = m
+            if progress_bar is not None:
+                progress_bar.progress((idx + 1) / len(batches))
+        return processed_results, model_used
+
+    # Single-article mode: parallelize batches across exclusive key_pool (1 key = 1 worker)
+    keys = api_keys if api_keys is not None else get_api_key_list()
+    if not keys:
+        _record_error("No Gemini API keys configured.", error_sink)
+        return [], ""
+
+    if len(keys) == 1 or len(batches) == 1:
+        return run_translator_ai_pipeline(
+            paras, glossary_pairs, models=models, pinned_api_key=keys[0],
+            progress_bar=progress_bar, error_sink=error_sink
+        )
+
+    key_pool = queue.Queue()
+    for k in keys:
+        key_pool.put(k)
+
+    def _batch_worker(b_idx, batch):
+        my_key = key_pool.get()
+        local_errs = []
+        try:
+            out, m = _process_one_batch(batch, my_key)
+            return b_idx, out, m, local_errs
+        finally:
+            key_pool.put(my_key)
+
+    ordered_outputs = [None] * len(batches)
+    completed = 0
+    model_used = ""
+    all_errors = []
+    max_workers = min(len(keys), len(batches))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_batch_worker, idx, batch) for idx, batch in enumerate(batches)]
+        for fut in as_completed(futures):
+            b_idx, out, m, errs = fut.result()
+            ordered_outputs[b_idx] = out
+            if m:
+                model_used = m
+            all_errors.extend(errs)
+            completed += 1
+            if progress_bar is not None:
+                progress_bar.progress(completed / len(batches))
+
+    if all_errors:
+        _record_error(all_errors[-1], error_sink)
+
+    processed_results = [seg for chunk in ordered_outputs if chunk for seg in chunk]
+    return processed_results, model_used
+
+def run_reviewer_ai_pipeline(paras, glossary_pairs, existing_trans_segments=None, models=None, api_keys=None, progress_bar=None, error_sink=None):
+    models = models or get_fallback_models()
+    keys = api_keys if api_keys is not None else get_api_key_list()
+    if not keys:
+        _record_error("No Gemini API keys configured.", error_sink)
+        return []
+
     has_arabic = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
 
     if not has_arabic:
@@ -1243,91 +1475,118 @@ def run_reviewer_ai_pipeline(paras, glossary_data, existing_trans_segments=None,
                     "en_start": seg.get("en_start"),
                     "arabic": seg.get("user_arabic", ""),
                     "glossary_notes": seg.get("glossary_notes", ""),
+                    "ar_start": None,
+                    "ar_end": None,
                 }
                 for idx, seg in enumerate(existing_trans_segments)
             ]
             progress_offset, progress_span = 0.0, 1.0
         else:
-            batches = [paras[i: i + BATCH_SIZE] for i in range(0, len(paras), BATCH_SIZE)]
-            draft_segments = []
-            for idx, batch in enumerate(batches):
-                batch_payload = [{"id": j + 1, "english": p.get("text", "")} for j, p in enumerate(batch)]
-                ai_trans = translate_batch_with_fallback(batch_payload, glossary_data)
-                res_by_id = {int(r.get("id", -1)): r for r in ai_trans}
-                for j, p in enumerate(batch):
-                    local_id = j + 1
-                    ai_t = res_by_id.get(local_id, {})
-                    draft_segments.append({
-                        "id": local_id + (idx * BATCH_SIZE),
-                        "english": p.get("text", ""),
-                        "en_start": p.get("start"),
-                        "arabic": ai_t.get("arabic_translation", ""),
-                        "glossary_notes": ai_t.get("glossary_notes", ""),
-                    })
-                if progress_bar is not None and batches:
-                    progress_bar.progress(((idx + 1) / len(batches)) * 0.5)
-            progress_offset, progress_span = 0.5, 0.5
-
-        rev_batches = [draft_segments[i: i + BATCH_SIZE] for i in range(0, len(draft_segments), BATCH_SIZE)]
-        for idx, r_batch in enumerate(rev_batches):
-            ai_revs = review_batch_with_fallback(r_batch, glossary_data)
-            rev_by_id = {int(r.get("id", -1)): r for r in ai_revs}
-            for d_seg in r_batch:
-                seg_id = int(d_seg.get("id", 0))
-                ai_r = rev_by_id.get(seg_id, {})
-                suggested = ai_r.get("suggested_arabic", "") or d_seg.get("arabic", "")
-                processed_results.append({
-                    "id": seg_id,
-                    "status": ai_r.get("status", "minor_edits"),
-                    "english": d_seg.get("english", ""),
-                    "en_start": d_seg.get("en_start"),
-                    "original_arabic": d_seg.get("arabic", ""),
-                    "suggested_arabic": suggested,
-                    "reasoning": ai_r.get("reasoning", "") + f" | {d_seg.get('glossary_notes', '')}",
+            trans_segs, _ = run_translator_ai_pipeline(
+                paras, glossary_pairs, models=models, api_keys=keys,
+                progress_bar=None, error_sink=error_sink
+            )
+            if progress_bar is not None:
+                progress_bar.progress(0.5)
+            draft_segments = [
+                {
+                    "id": seg["id"],
+                    "english": seg.get("english", ""),
+                    "en_start": seg.get("en_start"),
+                    "arabic": seg.get("user_arabic", ""),
+                    "glossary_notes": seg.get("glossary_notes", ""),
                     "ar_start": None,
                     "ar_end": None,
-                    "user_arabic": suggested,
-                    "is_approved": ai_r.get("status") == "perfect" and bool(suggested.strip()),
-                })
-            if progress_bar is not None and rev_batches:
-                progress_bar.progress(min(1.0, progress_offset + ((idx + 1) / len(rev_batches)) * progress_span))
+                }
+                for seg in trans_segs
+            ]
+            progress_offset, progress_span = 0.5, 0.5
     else:
         segments = smart_align(paras)
-        reviewable_segs = []
+        draft_segments = []
         for s in segments:
             if s.get("arabic") == "[MISSING ARABIC TRANSLATION]" and s.get("english") != "[MISSING ENGLISH SOURCE]":
-                tr_res = translate_with_ai(s.get("english", ""), glossary_data)
+                tr_res = translate_with_ai(s.get("english", ""), glossary_pairs, models=models, api_key=keys[0], error_sink=error_sink)
                 s["arabic"] = tr_res.get("arabic_translation", "")
             if s.get("arabic") and s.get("arabic") != "[MISSING ARABIC TRANSLATION]":
-                reviewable_segs.append(s)
-
-        batches = [reviewable_segs[i: i + BATCH_SIZE] for i in range(0, len(reviewable_segs), BATCH_SIZE)]
-        for idx, batch in enumerate(batches):
-            ai_results = review_batch_with_fallback(batch, glossary_data)
-            rev_by_id = {int(r.get("id", -1)): r for r in ai_results}
-            for o_seg in batch:
-                seg_id = int(o_seg.get("id", 0))
-                ai_res = rev_by_id.get(seg_id, {})
-                suggested = ai_res.get("suggested_arabic", "") or o_seg.get("arabic", "")
-                processed_results.append({
-                    "id": seg_id,
-                    "status": ai_res.get("status", "minor_edits"),
-                    "english": o_seg.get("english", ""),
+                draft_segments.append({
+                    "id": s["id"],
+                    "english": s.get("english", ""),
                     "en_start": None,
-                    "original_arabic": o_seg.get("arabic", ""),
-                    "suggested_arabic": suggested,
-                    "reasoning": ai_res.get("reasoning", ""),
-                    "ar_start": o_seg.get("ar_start"),
-                    "ar_end": o_seg.get("ar_end"),
-                    "user_arabic": suggested,
-                    "is_approved": ai_res.get("status") == "perfect" and bool(suggested.strip()),
+                    "arabic": s.get("arabic", ""),
+                    "glossary_notes": "",
+                    "ar_start": s.get("ar_start"),
+                    "ar_end": s.get("ar_end"),
                 })
-            if progress_bar is not None and batches:
-                progress_bar.progress((idx + 1) / len(batches))
+        progress_offset, progress_span = 0.0, 1.0
 
-    return processed_results
+    rev_batches = build_word_budget_batches(draft_segments, lambda x: x.get("english", ""), TARGET_REVIEW_WORDS, MAX_REVIEW_PARAS)
+    if not rev_batches:
+        return []
 
-def retry_incomplete_segments(segments, mode, glossary_data, progress_bar=None):
+    def _run_rev_batch(r_batch, key_to_use, local_errs=None):
+        ai_revs = review_batch_with_fallback(r_batch, glossary_pairs, models=models, api_key=key_to_use, error_sink=local_errs)
+        rev_by_id = {int(r.get("id", -1)): r for r in ai_revs}
+        out = []
+        for d_seg in r_batch:
+            seg_id = int(d_seg.get("id", 0))
+            ai_r = rev_by_id.get(seg_id, {})
+            suggested = ai_r.get("suggested_arabic", "") or d_seg.get("arabic", "")
+            notes_suffix = f" | {d_seg.get('glossary_notes', '')}" if d_seg.get("glossary_notes") else ""
+            out.append({
+                "id": seg_id,
+                "status": ai_r.get("status", "minor_edits"),
+                "english": d_seg.get("english", ""),
+                "en_start": d_seg.get("en_start"),
+                "original_arabic": d_seg.get("arabic", ""),
+                "suggested_arabic": suggested,
+                "reasoning": ai_r.get("reasoning", "") + notes_suffix,
+                "ar_start": d_seg.get("ar_start"),
+                "ar_end": d_seg.get("ar_end"),
+                "user_arabic": suggested,
+                "is_approved": ai_r.get("status") == "perfect" and bool(suggested.strip()),
+            })
+        return out
+
+    if len(keys) == 1 or len(rev_batches) == 1:
+        processed_results = []
+        for idx, r_batch in enumerate(rev_batches):
+            processed_results.extend(_run_rev_batch(r_batch, keys[0], error_sink))
+            if progress_bar is not None:
+                progress_bar.progress(min(1.0, progress_offset + ((idx + 1) / len(rev_batches)) * progress_span))
+        return processed_results
+
+    key_pool = queue.Queue()
+    for k in keys:
+        key_pool.put(k)
+
+    def _rev_worker(b_idx, r_batch):
+        my_key = key_pool.get()
+        local_errs = []
+        try:
+            return b_idx, _run_rev_batch(r_batch, my_key, local_errs), local_errs
+        finally:
+            key_pool.put(my_key)
+
+    ordered_outputs = [None] * len(rev_batches)
+    completed = 0
+    all_errors = []
+    with ThreadPoolExecutor(max_workers=min(len(keys), len(rev_batches))) as executor:
+        futures = [executor.submit(_rev_worker, idx, rb) for idx, rb in enumerate(rev_batches)]
+        for fut in as_completed(futures):
+            b_idx, out, errs = fut.result()
+            ordered_outputs[b_idx] = out
+            all_errors.extend(errs)
+            completed += 1
+            if progress_bar is not None:
+                progress_bar.progress(min(1.0, progress_offset + (completed / len(rev_batches)) * progress_span))
+
+    if all_errors:
+        _record_error(all_errors[-1], error_sink)
+
+    return [seg for chunk in ordered_outputs if chunk for seg in chunk]
+
+def retry_incomplete_segments(segments, mode, glossary_pairs, models=None, api_key=None, progress_bar=None, error_sink=None):
     missing = [
         idx for idx, seg in enumerate(segments)
         if not is_segment_complete(seg) and seg.get("english") not in ["", "[MISSING ENGLISH SOURCE]"]
@@ -1335,12 +1594,16 @@ def retry_incomplete_segments(segments, mode, glossary_data, progress_bar=None):
     if not missing:
         return segments
 
-    get_fallback_models.clear()
+    if models is None:
+        get_fallback_models.clear()
+        models = get_fallback_models()
+
     for step, idx in enumerate(missing):
         item = segments[idx]
         eng_text = item.get("english", "")
+        chosen_key = api_key or get_next_api_key()
         if mode == "Translator Mode":
-            retry_res = translate_with_ai(eng_text, glossary_data)
+            retry_res = translate_with_ai(eng_text, glossary_pairs, models=models, api_key=chosen_key, error_sink=error_sink)
             ar_txt = retry_res.get("arabic_translation", "").strip()
             if ar_txt:
                 item["arabic_translation"] = ar_txt
@@ -1349,11 +1612,11 @@ def retry_incomplete_segments(segments, mode, glossary_data, progress_bar=None):
         else:
             orig_ar = str(item.get("original_arabic", "")).strip()
             if not orig_ar:
-                tr_res = translate_with_ai(eng_text, glossary_data)
+                tr_res = translate_with_ai(eng_text, glossary_pairs, models=models, api_key=chosen_key, error_sink=error_sink)
                 orig_ar = tr_res.get("arabic_translation", "").strip()
                 item["original_arabic"] = orig_ar
             if orig_ar:
-                rev_res = review_with_ai(eng_text, orig_ar, glossary_data)
+                rev_res = review_with_ai(eng_text, orig_ar, glossary_pairs, models=models, api_key=chosen_key, error_sink=error_sink)
                 suggested = rev_res.get("suggested_arabic", "").strip() or orig_ar
                 item["status"] = rev_res.get("status", "minor_edits")
                 item["suggested_arabic"] = suggested
@@ -1442,7 +1705,8 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
     tab_pipe, tab_team, tab_sys = st.tabs(["🚀 The Pipeline", "👥 Team Operations", "⚙️ System Tools"])
     vols = fetch_volunteers()
     sessions_map = fetch_sessions_map()
-    glossary_text_admin, glossary_count_admin = fetch_glossary()
+    glossary_pairs_admin = fetch_glossary_pairs()
+    glossary_count_admin = len(glossary_pairs_admin)
 
     def format_vol_label(email_key):
         if not email_key or email_key.startswith("["):
@@ -1578,13 +1842,171 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
                             if valid_docs:
                                 # ---------------------------------------------------------
-                                # PRE-TRANSLATION GATE (ONE ARTICLE AT A TIME)
+                                # PRE-TRANSLATION GATE (ONE-CLICK BATCH + SINGLE OVERRIDE)
                                 # ---------------------------------------------------------
                                 st.divider()
-                                st.write("### ⚡ 2. الترجمة المسبقة عبر الذكاء الاصطناعي (مقالة بمقالة)")
-                                st.caption(f"ترجم المقالات هنا واحدة تلو الأخرى قبل التوزيع. لن يظهر في التوزيع أدناه إلا المقالات المترجمة بالكامل 100%. (المسرد: {glossary_count_admin} مصطلح)")
+                                active_keys = get_api_key_list()
+                                st.write("### ⚡ 2. الترجمة السريعة المسبقة (قبل التوزيع)")
+                                st.caption(
+                                    f"تقطيع ذكي (1,200 كلمة/دفعة) + مسرد مجهري ({glossary_count_admin} مصطلح) + توازي على {len(active_keys)} مفتاح. "
+                                    "المقالات المترجمة مسبقاً تُتخطى تلقائياً ولا يُعاد ترجمتها."
+                                )
 
                                 ready_to_dispatch_docs = []
+                                pending_docs = []
+
+                                for d in valid_docs:
+                                    d_id = d["id"]
+                                    sess_info = sessions_map.get(d_id)
+                                    is_trans_session = sess_info and sess_info.get("mode") in ["Translator Mode", ""]
+                                    d_status = sess_info["draft_status"] if is_trans_session else "empty"
+                                    if d_status == "ready":
+                                        ready_to_dispatch_docs.append(d)
+                                    else:
+                                        pending_docs.append((d, d_status, sess_info if is_trans_session else None))
+
+                                # ONE-CLICK TRANSLATE ALL PENDING ARTICLES
+                                if pending_docs:
+                                    if st.button(
+                                        f"🚀 ترجمة جميع المقالات المتبقية دفعة واحدة ({len(pending_docs)} مقالة)",
+                                        type="primary",
+                                        use_container_width=True,
+                                        key="translate_all_pending_btn"
+                                    ):
+                                        st.session_state["auto_dispatch_open"] = True
+                                        st.session_state["staging_proposal"] = None
+                                        if not active_keys:
+                                            st.session_state["admin_ai_notice"] = ("error", "❌ لا توجد مفاتيح GEMINI_API_KEYS مهيأة في Streamlit Secrets.")
+                                            st.rerun()
+
+                                        t0 = time.time()
+                                        models_list = get_fallback_models()
+                                        status_box = st.empty()
+                                        prog = st.progress(0)
+
+                                        # Step A (Main Thread): Read Drive docs safely & filter locked / Drive-translated files
+                                        status_box.info(f"📖 جاري قراءة {len(pending_docs)} مقالة من Google Drive وفحص حالتها...")
+                                        work_queue = []
+                                        imported_count = 0
+                                        skipped_locked = []
+
+                                        for d, d_status, s_info in pending_docs:
+                                            d_id, d_name = d["id"], d["name"]
+                                            locked, who = is_session_actively_locked(d_id)
+                                            if locked:
+                                                skipped_locked.append(f"{d_name} ({who})")
+                                                continue
+
+                                            if d_status == "partial" and s_info:
+                                                work_queue.append({
+                                                    "kind": "retry",
+                                                    "doc_id": d_id,
+                                                    "doc_name": d_name,
+                                                    "segments": list(s_info["segments"]),
+                                                })
+                                            else:
+                                                paras = extract_text_from_drive(d_id, store_parent=False)
+                                                if not paras:
+                                                    continue
+                                                has_ar_drive = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+                                                if has_ar_drive:
+                                                    # Already translated inside Google Drive -> import cleanly, zero AI call
+                                                    imported_segs = import_existing_drive_translation(paras, glossary_pairs_admin)
+                                                    row_idx, locked_by = ensure_session_row_for_admin(d_id)
+                                                    if not locked_by and imported_segs:
+                                                        save_draft_to_sheet(d_id, "", row_idx, imported_segs, mode="Translator Mode", keep_unlocked=True)
+                                                        imported_count += 1
+                                                else:
+                                                    work_queue.append({
+                                                        "kind": "full",
+                                                        "doc_id": d_id,
+                                                        "doc_name": d_name,
+                                                        "paras": paras,
+                                                    })
+
+                                        # Step B (Parallel across exclusive key_pool): Translate articles simultaneously
+                                        completed_ok = 0
+                                        partial_articles = []
+                                        last_err = ""
+                                        used_models = set()
+
+                                        if work_queue:
+                                            status_box.info(
+                                                f"🚀 جاري ترجمة {len(work_queue)} مقالة بالتوازي عبر {min(len(active_keys), len(work_queue))} مسار مستقل... "
+                                                "(يتم حفظ كل مقالة فور انتهائها تلقائياً)"
+                                            )
+                                            key_pool = queue.Queue()
+                                            for k in active_keys:
+                                                key_pool.put(k)
+
+                                            def _article_worker(job):
+                                                my_key = key_pool.get()
+                                                errs = []
+                                                try:
+                                                    if job["kind"] == "retry":
+                                                        segs = retry_incomplete_segments(
+                                                            job["segments"], "Translator Mode", glossary_pairs_admin,
+                                                            models=models_list, api_key=my_key, error_sink=errs
+                                                        )
+                                                        m_used = models_list[0] if models_list else ""
+                                                    else:
+                                                        segs, m_used = run_translator_ai_pipeline(
+                                                            job["paras"], glossary_pairs_admin,
+                                                            models=models_list, pinned_api_key=my_key, error_sink=errs
+                                                        )
+                                                    return job["doc_id"], job["doc_name"], segs, m_used, errs
+                                                finally:
+                                                    key_pool.put(my_key)
+
+                                            max_w = min(len(active_keys), len(work_queue))
+                                            done_jobs = 0
+                                            with ThreadPoolExecutor(max_workers=max_w) as executor:
+                                                futures = [executor.submit(_article_worker, j) for j in work_queue]
+                                                for fut in as_completed(futures):
+                                                    d_id, d_name, segs, m_used, errs = fut.result()
+                                                    done_jobs += 1
+                                                    if m_used:
+                                                        used_models.add(m_used)
+                                                    if errs:
+                                                        last_err = errs[-1]
+
+                                                    # Main thread checkpoint save (race-condition safe)
+                                                    still_locked, _ = is_session_actively_locked(d_id)
+                                                    st_tag, d_cnt, t_cnt = summarize_segments(segs)
+                                                    if not still_locked and d_cnt > 0:
+                                                        row_idx, l_by = ensure_session_row_for_admin(d_id)
+                                                        if not l_by:
+                                                            save_draft_to_sheet(d_id, "", row_idx, segs, mode="Translator Mode", keep_unlocked=True)
+
+                                                    if st_tag == "ready":
+                                                        completed_ok += 1
+                                                    else:
+                                                        partial_articles.append(f"{d_name} ({d_cnt}/{t_cnt})")
+
+                                                    prog.progress(done_jobs / len(work_queue))
+                                                    status_box.info(f"⏳ أُنجزت {done_jobs} / {len(work_queue)} مقالة... (آخر مقالة محفوظة: {d_name})")
+
+                                        elapsed = int(time.time() - t0)
+                                        summary_parts = []
+                                        if completed_ok:
+                                            summary_parts.append(f"تمت ترجمة {completed_ok} مقالة بالكامل")
+                                        if imported_count:
+                                            summary_parts.append(f"تم استيراد {imported_count} مقالة مترجمة مسبقاً في Drive دون إعادة ترجمة")
+                                        if partial_articles:
+                                            summary_parts.append(f"مقالات ناقصة يمكن إكمالها: {', '.join(partial_articles)}")
+                                        if skipped_locked:
+                                            summary_parts.append(f"مقفلة لدى متطوع: {', '.join(skipped_locked)}")
+
+                                        model_note = f" | النموذج: {', '.join(sorted(used_models))}" if used_models else ""
+                                        msg = f"⚡ {' — '.join(summary_parts)} (الزمن: {elapsed} ثانية{model_note})."
+                                        if last_err and partial_articles:
+                                            msg += f" آخر خطأ: {last_err}"
+                                            st.session_state["admin_ai_notice"] = ("warning", msg)
+                                        elif partial_articles:
+                                            st.session_state["admin_ai_notice"] = ("warning", msg)
+                                        else:
+                                            st.session_state["admin_ai_notice"] = ("success", msg)
+                                        st.rerun()
 
                                 for d in valid_docs:
                                     d_id = d["id"]
@@ -1592,9 +2014,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     sess_info = sessions_map.get(d_id)
                                     is_trans_session = sess_info and sess_info.get("mode") in ["Translator Mode", ""]
                                     d_status = sess_info["draft_status"] if is_trans_session else "empty"
-
-                                    if d_status == "ready":
-                                        ready_to_dispatch_docs.append(d)
 
                                     with st.container(border=True):
                                         p_col1, p_col2 = st.columns([4, 1.4])
@@ -1613,7 +2032,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                     st.rerun()
                                                 prog = st.progress(0)
                                                 with st.spinner(f"جاري إكمال الفقرات الناقصة لـ '{d_name}'..."):
-                                                    updated_segs = retry_incomplete_segments(sess_info["segments"], "Translator Mode", glossary_text_admin, progress_bar=prog)
+                                                    updated_segs = retry_incomplete_segments(sess_info["segments"], "Translator Mode", glossary_pairs_admin, progress_bar=prog)
                                                     st_tag, d_cnt, t_cnt = summarize_segments(updated_segs)
                                                     if d_cnt > 0:
                                                         save_draft_to_sheet(d_id, "", row_idx, updated_segs, mode="Translator Mode", keep_unlocked=True)
@@ -1625,7 +2044,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                 st.rerun()
                                         else:
                                             p_col1.markdown(f"⚪ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; `غير مترجمة بعد`")
-                                            if p_col2.button("⚡ ترجم المقالة", key=f"pre_trans_{d_id}", type="primary", use_container_width=True):
+                                            if p_col2.button("⚡ ترجم المقالة", key=f"pre_trans_{d_id}", use_container_width=True):
                                                 st.session_state["auto_dispatch_open"] = True
                                                 st.session_state["staging_proposal"] = None
                                                 row_idx, locked_by = ensure_session_row_for_admin(d_id)
@@ -1637,16 +2056,20 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                     st.session_state["admin_ai_notice"] = ("error", f"❌ تعذّر قراءة نص '{d_name}' من Google Drive أو أن الملف فارغ.")
                                                     st.rerun()
                                                 prog = st.progress(0)
-                                                with st.spinner(f"جاري ترجمة '{d_name}' ({len(paras)} فقرة)... يرجى إبقاء الصفحة مفتوحة."):
-                                                    results = run_translator_ai_pipeline(paras, glossary_text_admin, progress_bar=prog)
+                                                t0 = time.time()
+                                                with st.spinner(f"جاري ترجمة '{d_name}' ({len(paras)} فقرة)..."):
+                                                    results, m_used = run_translator_ai_pipeline(paras, glossary_pairs_admin, progress_bar=prog)
+                                                    elapsed = int(time.time() - t0)
                                                     st_tag, d_cnt, t_cnt = summarize_segments(results)
                                                     if d_cnt > 0:
                                                         save_draft_to_sheet(d_id, "", row_idx, results, mode="Translator Mode", keep_unlocked=True)
-                                                    if st_tag == "ready":
-                                                        st.session_state["admin_ai_notice"] = ("success", f"✅ تمت ترجمة '{d_name}' بالكامل ({t_cnt} فقرة) وحفظها للفتح الفوري!")
+                                                    if m_used == "Imported from Drive":
+                                                        st.session_state["admin_ai_notice"] = ("success", f"📄 تم استيراد الترجمة الموجودة مسبقاً في Drive لـ '{d_name}' ({t_cnt} فقرة) دون إعادة ترجمتها.")
+                                                    elif st_tag == "ready":
+                                                        st.session_state["admin_ai_notice"] = ("success", f"✅ تمت ترجمة '{d_name}' بالكامل ({t_cnt} فقرة) في {elapsed} ثانية ({m_used})!")
                                                     else:
                                                         err_txt = st.session_state.get("last_ai_error", "")
-                                                        st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من '{d_name}'. يمكنك الضغط على 'إكمال الناقص'. {f'السبب: {err_txt}' if err_txt else ''}")
+                                                        st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من '{d_name}'. {f'السبب: {err_txt}' if err_txt else ''}")
                                                 st.rerun()
 
                                 # ---------------------------------------------------------
@@ -1656,7 +2079,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 st.write(f"### 📊 3. Distribution Setup — الجاهز للتوزيع: {len(ready_to_dispatch_docs)} / {len(valid_docs)}")
 
                                 if not ready_to_dispatch_docs:
-                                    st.info("ℹ️ قم بترجمة مقالة واحدة على الأقل بالكامل (✅) في الخطوة السابقة لتفعيل التوزيع والإرسال.")
+                                    st.info("ℹ️ اضغط على زر الترجمة أعلاه لترجمة مقالة واحدة على الأقل بالكامل (✅) لتفعيل التوزيع والإرسال.")
                                 else:
                                     c3, c4 = st.columns(2)
                                     sub_date = c3.date_input("📅 Final Submission Date:", value=datetime.today() + timedelta(days=20))
@@ -2111,7 +2534,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 if is_partial_review and sess_info:
                                     prog = st.progress(0)
                                     with st.spinner(f"جاري إكمال فقرات التدقيق الناقصة لـ '{t.get('doc_name')}'..."):
-                                        updated_segs = retry_incomplete_segments(sess_info["segments"], "Reviewer Mode", glossary_text_admin, progress_bar=prog)
+                                        updated_segs = retry_incomplete_segments(sess_info["segments"], "Reviewer Mode", glossary_pairs_admin, progress_bar=prog)
                                         still_locked, who_locked = is_session_actively_locked(d_id)
                                         if still_locked:
                                             st.session_state["admin_ai_notice"] = ("warning", f"⚠️ فتح المتطوع ({who_locked}) المقالة أثناء التجهيز، تم التراجع حفاظاً على عمله.")
@@ -2137,12 +2560,14 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                         else None
                                     )
                                     prog = st.progress(0)
+                                    t0 = time.time()
                                     with st.spinner(f"جاري تجهيز مسودة التدقيق والفروقات لـ '{t.get('doc_name')}'..."):
                                         rev_results = run_reviewer_ai_pipeline(
-                                            paras, glossary_text_admin,
+                                            paras, glossary_pairs_admin,
                                             existing_trans_segments=existing_trans,
                                             progress_bar=prog
                                         )
+                                        elapsed = int(time.time() - t0)
                                         still_locked, who_locked = is_session_actively_locked(d_id)
                                         if still_locked:
                                             st.session_state["admin_ai_notice"] = ("warning", f"⚠️ فتح المتطوع ({who_locked}) المقالة أثناء التجهيز، تم التراجع حفاظاً على عمله.")
@@ -2151,7 +2576,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                         if d_cnt > 0:
                                             save_draft_to_sheet(d_id, "", row_idx, rev_results, mode="Reviewer Mode", keep_unlocked=True)
                                         if st_tag == "ready":
-                                            st.session_state["admin_ai_notice"] = ("success", f"✅ مسودة التدقيق جاهزة للفتح الفوري لـ '{t.get('doc_name')}' ({t_cnt} فقرة)!")
+                                            st.session_state["admin_ai_notice"] = ("success", f"✅ مسودة التدقيق جاهزة للفتح الفوري لـ '{t.get('doc_name')}' ({t_cnt} فقرة في {elapsed} ثانية)!")
                                         else:
                                             err_txt = st.session_state.get("last_ai_error", "")
                                             st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من التدقيق. {f'السبب: {err_txt}' if err_txt else ''}")
@@ -2492,7 +2917,8 @@ def flush_and_save_draft():
                 mode=app_mode,
             )
 
-glossary_data, glossary_term_count = fetch_glossary()
+glossary_pairs = fetch_glossary_pairs()
+glossary_term_count = len(glossary_pairs)
 c1, c2 = st.columns([3.5, 2.5])
 c1.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
 with c2:
@@ -2516,8 +2942,6 @@ with c2:
     else:
         g_col.warning("⚠️ No Glossary")
 
-is_bypass_task = task.get("translator") == ""
-
 if not st.session_state.get("processed_data"):
     lock = manage_document_lock(file_id, st.session_state.get("user_email"), expected_mode=app_mode)
     if lock["status"] == "blocked":
@@ -2540,10 +2964,10 @@ if not st.session_state.get("processed_data"):
         st.info("⏳ جاري معالجة المقالة عبر الذكاء الاصطناعي... يرجى الانتظار وعدم تحديث الصفحة لتجنب فقدان البيانات.")
 
         if app_mode == "Translator Mode":
-            processed_results = run_translator_ai_pipeline(paras, glossary_data, progress_bar=progress_bar)
+            processed_results, _ = run_translator_ai_pipeline(paras, glossary_pairs, progress_bar=progress_bar)
         else:
             processed_results = run_reviewer_ai_pipeline(
-                paras, glossary_data,
+                paras, glossary_pairs,
                 existing_trans_segments=lock.get("pretranslated_segments"),
                 progress_bar=progress_bar
             )
@@ -2577,7 +3001,7 @@ if empty_segments_count > 0:
     if st.button("🔄 إعادة توليد الفقرات الفارغة بالذكاء الاصطناعي", type="primary"):
         with st.spinner("جاري إعادة معالجة الفقرات الفارغة..."):
             st.session_state["processed_data"] = retry_incomplete_segments(
-                st.session_state["processed_data"], app_mode, glossary_data
+                st.session_state["processed_data"], app_mode, glossary_pairs
             )
             flush_and_save_draft()
             st.rerun()
@@ -2592,7 +3016,7 @@ for i, item in enumerate(st.session_state.get("processed_data", [])):
             st.markdown(f"### Segment {seg_id}")
             c_en, c_ar = st.columns(2)
             c_en.info(item.get("english", ""))
-            if item.get("glossary_notes"):
+            if item.get("glossary_notes") and item.get("glossary_notes") != "None":
                 c_en.caption(f"💡 {item.get('glossary_notes')}")
             final_text = c_ar.text_area("Final text", value=item.get("user_arabic", ""), height=120, key=f"edit_{file_id}_{i}", label_visibility="collapsed")
             if final_text != item.get("user_arabic"):
@@ -2656,10 +3080,10 @@ if approved_count == total_segments and total_segments > 0:
                     i.get("ar_start") is not None and i.get("ar_end") is not None
                     for i in finalized_data
                 )
-                if app_mode == "Translator Mode" or is_bypass_task or not has_index_anchors:
-                    success, err_msg = push_to_drive_translator(file_id, finalized_data)
-                else:
+                if has_index_anchors:
                     success, err_msg = push_to_drive_reviewer(file_id, finalized_data)
+                else:
+                    success, err_msg = push_to_drive_translator(file_id, finalized_data)
 
                 if success and not verify_drive_has_arabic(file_id):
                     success = False
