@@ -87,6 +87,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+
 def apply_custom_css():
     st.markdown(
         """
@@ -102,7 +103,7 @@ def apply_custom_css():
             border-radius: 8px !important;
         }
 
-        button[kind="primary"] {
+        button[kind="primary"], button[kind="primaryFormSubmit"] {
             background-color: #10B981 !important;
             border-color: #10B981 !important;
             color: white !important;
@@ -112,7 +113,7 @@ def apply_custom_css():
             padding: 0.45rem 1rem !important;
             transition: all 0.2s ease-in-out !important;
         }
-        button[kind="primary"]:hover {
+        button[kind="primary"]:hover, button[kind="primaryFormSubmit"]:hover {
             background-color: #059669 !important;
             border-color: #059669 !important;
             transform: translateY(-1px);
@@ -242,6 +243,7 @@ def apply_custom_css():
         unsafe_allow_html=True,
     )
 
+
 apply_custom_css()
 
 components.html(
@@ -274,11 +276,14 @@ def login_screen():
         with st.container(border=True):
             with st.form("login_form"):
                 email = st.text_input("Enter your registered email address:").strip().lower()
-                password = st.text_input("Admin Password (Leave blank if you are a volunteer):", type="password")
+                password = st.text_input(
+                    "Admin Password (Leave blank if you are a volunteer):",
+                    type="password",
+                )
 
                 if st.form_submit_button("Access Portal", type="primary", use_container_width=True):
-                    admin_email = st.secrets.get("ADMIN_EMAIL", "").strip().lower()
-                    admin_password = st.secrets.get("ADMIN_PASSWORD", "")
+                    admin_email = str(st.secrets.get("ADMIN_EMAIL", "")).strip().lower()
+                    admin_password = str(st.secrets.get("ADMIN_PASSWORD", ""))
 
                     if admin_email and email == admin_email:
                         if password == admin_password:
@@ -311,6 +316,7 @@ def login_screen():
                             st.error("Email not recognized in the system.")
     return False
 
+
 if not login_screen():
     st.stop()
 
@@ -335,7 +341,7 @@ for k, default_val in [
 if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_state.get("source_file_id"):
     col1, col2 = st.columns([5, 1])
     col1.title("⚡ Arabic Essay Service Coordinator Hub")
-    if col2.button("🚪 Logout", type="primary", use_container_width=True):
+    if col2.button("🚪 Logout", type="primary", use_container_width=True, key="admin_logout_btn"):
         st.session_state.clear()
         st.rerun()
 
@@ -378,6 +384,13 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             return "#A78BFA", "rgba(167, 139, 250, 0.13)"
         return "#64748B", "rgba(100, 116, 139, 0.12)"
 
+    def resolve_updated_due(new_dt, orig_dt, orig_str):
+        if new_dt == orig_dt:
+            return orig_str
+        if new_dt is None:
+            return ""
+        return new_dt.strftime("%b %d")
+
     # ---------------------------------------------------------
     # TAB 1: THE PIPELINE
     # ---------------------------------------------------------
@@ -394,8 +407,8 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
         # --- AUTO-DISPATCH NEW EDITION ---
         with st.expander("➕ Expand to Auto-Dispatch New Edition", expanded=st.session_state.get("auto_dispatch_open", False)):
-            t_active = [e for e, d in vols.items() if "translator" in d.get("role") and d.get("status", "").lower() == "active"]
-            r_active = [e for e, d in vols.items() if "reviewer" in d.get("role") and d.get("status", "").lower() == "active"]
+            t_active = [e for e, d in vols.items() if "translator" in d.get("role", "") and d.get("status", "").lower() == "active"]
+            r_active = [e for e, d in vols.items() if "reviewer" in d.get("role", "") and d.get("status", "").lower() == "active"]
 
             try:
                 year_folders = [f for f in list_drive_folders() if "Edition" in f["name"] or "202" in f["name"]]
@@ -426,15 +439,26 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             st.divider()
                             st.write("### 🧹 1. Pre-Dispatch Audit & Clean-up")
                             st.caption("Selected files will be moved to the global 'Dump' folder.")
-                            docs_to_trash = st.multiselect("Select irrelevant files to discard:", [d["name"] for d in new_docs])
 
-                            if st.button("📦 Move Selected to Dump Folder", type="primary"):
+                            name_counts = Counter(d["name"] for d in new_docs)
+                            trash_label_to_id = {}
+                            for d in new_docs:
+                                lbl = f"{d['name']} ({d['id'][:6]})" if name_counts[d["name"]] > 1 else d["name"]
+                                trash_label_to_id[lbl] = d["id"]
+
+                            docs_to_trash_labels = st.multiselect(
+                                "Select irrelevant files to discard:",
+                                list(trash_label_to_id.keys()),
+                                key="dispatch_trash_select",
+                            )
+                            trash_ids = {trash_label_to_id[lbl] for lbl in docs_to_trash_labels}
+
+                            if st.button("📦 Move Selected to Dump Folder", type="primary", key="dispatch_dump_btn"):
                                 st.session_state["auto_dispatch_open"] = True
-                                if docs_to_trash:
+                                if trash_ids:
                                     with st.spinner("Routing files to the Dump folder..."):
                                         DUMP_FOLDER_ID = "11A02NlrTcDmqzluBSYgur44ERiosd6GE"
-                                        for d_name in docs_to_trash:
-                                            d_id = next(d["id"] for d in new_docs if d["name"] == d_name)
+                                        for d_id in trash_ids:
                                             drive_service.files().update(
                                                 fileId=d_id,
                                                 addParents=DUMP_FOLDER_ID,
@@ -442,13 +466,13 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                 fields="id, parents",
                                             ).execute()
                                     clear_all_caches()
-                                    st.success(f"Moved {len(docs_to_trash)} files to Dump!")
+                                    st.success(f"Moved {len(trash_ids)} files to Dump!")
                                     time.sleep(1.0)
                                     st.rerun()
                                 else:
                                     st.warning("Please select at least one document to discard.")
 
-                            valid_docs = [d for d in new_docs if d["name"] not in docs_to_trash]
+                            valid_docs = [d for d in new_docs if d["id"] not in trash_ids]
 
                             if valid_docs:
                                 st.divider()
@@ -631,7 +655,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                             summary_parts.append(f"مقفلة: {', '.join(skipped_locked)}")
 
                                         model_note = f" | النموذج: {', '.join(sorted(used_models))}" if used_models else ""
-                                        msg = f"⚡ {' — '.join(summary_parts)} (الزمن: {elapsed} ثانية{model_note})."
+                                        msg = f"⚡ {' — '.join(summary_parts) if summary_parts else 'لم تتم معالجة مقالات جديدة'} (الزمن: {elapsed} ثانية{model_note})."
                                         if last_err and partial_articles:
                                             msg += f" آخر خطأ: {last_err}"
                                             st.session_state["admin_ai_notice"] = ("warning", msg)
@@ -740,15 +764,20 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     st.info("ℹ️ قم بترجمة مقالة واحدة على الأقل بالكامل (✅) أعلاه لتفعيل التوزيع.")
                                 else:
                                     c3, c4 = st.columns(2)
-                                    sub_date = c3.date_input("📅 Final Submission Date:", value=datetime.today() + timedelta(days=20))
+                                    sub_date = c3.date_input(
+                                        "📅 Final Submission Date:",
+                                        value=datetime.today().date() + timedelta(days=20),
+                                        key="dispatch_sub_date",
+                                    )
                                     with c4:
-                                        pool_t = st.multiselect("Translators:", t_active, format_func=format_vol_label)
-                                        pool_r = st.multiselect("Reviewers (Mandatory):", r_active, format_func=format_vol_label)
+                                        pool_t = st.multiselect("Translators:", t_active, format_func=format_vol_label, key="dispatch_pool_t")
+                                        pool_r = st.multiselect("Reviewers (Mandatory):", r_active, format_func=format_vol_label, key="dispatch_pool_r")
 
                                     if st.button(
                                         f"🔄 Analyze & Preview Distribution ({len(ready_to_dispatch_docs)} Ready Articles)",
                                         type="primary",
                                         use_container_width=True,
+                                        key="dispatch_preview_btn",
                                     ):
                                         st.session_state["auto_dispatch_open"] = True
                                         if not pool_r:
@@ -826,7 +855,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 st.caption(f"📄 **{pt['doc_name']}** ({pt['wc']} words) ➔ T: {t_disp} | R: {format_vol_label(pt['reviewer'])}")
 
                             c_app, c_can = st.columns(2)
-                            if c_app.button("✅ Approve & Dispatch", type="primary", use_container_width=True):
+                            if c_app.button("✅ Approve & Dispatch", type="primary", use_container_width=True, key="dispatch_approve_btn"):
                                 active_proposal = st.session_state.get("staging_proposal")
                                 st.session_state["staging_proposal"] = None
                                 st.session_state["auto_dispatch_open"] = False
@@ -857,7 +886,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                             st.session_state["admin_ai_notice"] = ("success", f"✅ تم توزيع {len(active_proposal['tasks'])} مقالة وإرسال {sent_cnt} إيميل بنجاح!")
                                         st.rerun()
 
-                            if c_can.button("❌ Cancel / Adjust", use_container_width=True):
+                            if c_can.button("❌ Cancel / Adjust", use_container_width=True, key="dispatch_cancel_btn"):
                                 st.session_state["staging_proposal"] = None
                                 st.session_state["auto_dispatch_open"] = True
                                 st.rerun()
@@ -880,7 +909,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                 sub_link = st.text_input("🔗 Edition Submission Folder Link (Google Drive):", placeholder="https://drive.google.com/drive/folders/...", key="deploy_sub_link")
                 client_email = st.text_input("📧 CC Client Email (Optional):", key="deploy_client_email")
 
-                if len(ready_tasks) > 1 and st.button(f"🚀 Deploy ALL {total_files} Files", type="primary", use_container_width=True):
+                if len(ready_tasks) > 1 and st.button(f"🚀 Deploy ALL {total_files} Files", type="primary", use_container_width=True, key="deploy_all_btn"):
                     sub_id = extract_id_from_url(sub_link)
                     if not sub_id:
                         st.error("Please paste a valid Google Drive Folder URL above.")
@@ -945,7 +974,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         ch1.subheader("📊 مصفوفة متابعة وإسناد المقالات النشطة")
         curr_time = time.time()
         time_since_refresh = curr_time - st.session_state["admin_last_refresh"]
-        if ch2.button("🔄 تحديث البيانات", type="primary", use_container_width=True):
+        if ch2.button("🔄 تحديث البيانات", type="primary", use_container_width=True, key="admin_refresh_btn"):
             if time_since_refresh < ADMIN_REFRESH_COOLDOWN_SECONDS:
                 mins_left = int((ADMIN_REFRESH_COOLDOWN_SECONDS - time_since_refresh) // 60)
                 secs_left = int((ADMIN_REFRESH_COOLDOWN_SECONDS - time_since_refresh) % 60)
@@ -1008,12 +1037,19 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                 ],
                 horizontal=True,
                 label_visibility="collapsed",
+                key="pipeline_quick_filter",
             )
-            srch = cf2.text_input("🔍 بحث:", "", label_visibility="collapsed", placeholder="🔍 بحث باسم المقالة أو المتطوع...").strip().lower()
+            srch = cf2.text_input(
+                "🔍 بحث:",
+                "",
+                label_visibility="collapsed",
+                placeholder="🔍 بحث باسم المقالة أو المتطوع...",
+                key="pipeline_search_input",
+            ).strip().lower()
 
-            base_t_opts = [""] + [e for e, d in vols.items() if "translator" in d.get("role") and d.get("status", "").lower() == "active"]
-            base_r_opts = [""] + [e for e, d in vols.items() if "reviewer" in d.get("role") and d.get("status", "").lower() == "active"]
-            base_rec_opts = [""] + [e for e, d in vols.items() if "recorder" in d.get("role") and d.get("status", "").lower() == "active"] + ["SKIP_AUDIO"]
+            base_t_opts = [""] + [e for e, d in vols.items() if "translator" in d.get("role", "") and d.get("status", "").lower() == "active"]
+            base_r_opts = [""] + [e for e, d in vols.items() if "reviewer" in d.get("role", "") and d.get("status", "").lower() == "active"]
+            base_rec_opts = [""] + [e for e, d in vols.items() if "recorder" in d.get("role", "") and d.get("status", "").lower() == "active"] + ["SKIP_AUDIO"]
 
             filtered_tasks = []
             for t_idx, t in enumerate(active_tasks):
@@ -1183,7 +1219,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
                     if save_top or save_bottom:
                         updated_rows = 0
+                        save_errors = []
                         matrix_email_outbox = []
+
                         with st.spinner("جاري حفظ التعديلات المعدّلة فقط..."):
                             for entry in form_entries:
                                 t_orig = entry["task"]
@@ -1201,45 +1239,37 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 if not changed:
                                     continue
 
-                                final_t_due = (
-                                    entry["new_t_date"].strftime("%b %d")
-                                    if entry["new_t_date"] != entry["orig_t_date"] and entry["new_t_date"]
-                                    else ("" if entry["new_t_date"] is None else t_orig.get("t_due", ""))
-                                )
-                                final_r_due = (
-                                    entry["new_r_date"].strftime("%b %d")
-                                    if entry["new_r_date"] != entry["orig_r_date"] and entry["new_r_date"]
-                                    else ("" if entry["new_r_date"] is None else t_orig.get("r_due", ""))
-                                )
-                                final_rec_due = (
-                                    ""
-                                    if skip_audio or entry["new_rec_date"] is None
-                                    else (
-                                        entry["new_rec_date"].strftime("%b %d")
-                                        if entry["new_rec_date"] != entry["orig_rec_date"]
-                                        else t_orig.get("rec_due", "")
-                                    )
-                                )
+                                final_t_due = resolve_updated_due(entry["new_t_date"], entry["orig_t_date"], t_orig.get("t_due", ""))
+                                final_r_due = resolve_updated_due(entry["new_r_date"], entry["orig_r_date"], t_orig.get("r_due", ""))
+                                final_rec_due = "" if skip_audio else resolve_updated_due(entry["new_rec_date"], entry["orig_rec_date"], t_orig.get("rec_due", ""))
 
-                                transition_task_and_notify(
-                                    task=t_orig,
-                                    new_t=entry["new_t"],
-                                    new_r=entry["new_r"],
-                                    new_rec=entry["new_rec"],
-                                    new_s=entry["new_s"],
-                                    new_t_due=final_t_due,
-                                    new_r_due=final_r_due,
-                                    new_rec_due=final_rec_due,
-                                    skip_audio=skip_audio,
-                                    vols=vols,
-                                    send_emails=send_auto_emails,
-                                    email_outbox=matrix_email_outbox,
-                                )
-                                updated_rows += 1
+                                try:
+                                    transition_task_and_notify(
+                                        task=t_orig,
+                                        new_t=entry["new_t"],
+                                        new_r=entry["new_r"],
+                                        new_rec=entry["new_rec"],
+                                        new_s=entry["new_s"],
+                                        new_t_due=final_t_due,
+                                        new_r_due=final_r_due,
+                                        new_rec_due=final_rec_due,
+                                        skip_audio=skip_audio,
+                                        vols=vols,
+                                        send_emails=send_auto_emails,
+                                        email_outbox=matrix_email_outbox,
+                                    )
+                                    updated_rows += 1
+                                except Exception as row_err:
+                                    save_errors.append(f"{t_orig.get('doc_name')}: {row_err}")
 
                             total_emails_sent, mail_errs = send_bulk_system_emails(matrix_email_outbox)
 
-                        if updated_rows == 0:
+                        if save_errors:
+                            st.session_state["admin_ai_notice"] = (
+                                "warning",
+                                f"⚠️ تم تحديث {updated_rows} مقالة مع خطأ في الحفظ: {save_errors[0]}",
+                            )
+                        elif updated_rows == 0:
                             st.session_state["admin_ai_notice"] = ("warning", "ℹ️ لم يتم رصد أي تعديل جديد للحفظ.")
                         elif mail_errs:
                             st.session_state["admin_ai_notice"] = (
@@ -1334,11 +1364,21 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
     with tab_team:
         st.subheader("Manage Volunteer Access")
         try:
-            res = sheets_service.spreadsheets().values().get(spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=VOLUNTEERS_RANGE).execute()
-            vol_data = res.get("values", []) or [["Email", "Name", "Role", "Status"]]
-            df_vol = pd.DataFrame(vol_data[1:], columns=vol_data[0])
+            res = sheets_service.spreadsheets().values().get(
+                spreadsheetId=GLOSSARY_SPREADSHEET_ID,
+                range=VOLUNTEERS_RANGE,
+            ).execute()
+            vol_data = res.get("values", [])
+            vol_headers = ["Email", "Name", "Role", "Status"]
+            raw_vol_rows = vol_data[1:] if len(vol_data) > 1 else []
+            cleaned_vol_rows = [(list(r) + [""] * 4)[:4] for r in raw_vol_rows]
+            df_vol = pd.DataFrame(cleaned_vol_rows, columns=vol_headers)
+
             edited_vol = st.data_editor(
-                df_vol, num_rows="dynamic", use_container_width=True,
+                df_vol,
+                num_rows="dynamic",
+                use_container_width=True,
+                key="volunteers_data_editor",
                 column_config={
                     "Role": st.column_config.SelectboxColumn("Role", options=[
                         "translator", "reviewer", "recorder",
@@ -1348,7 +1388,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                     "Status": st.column_config.SelectboxColumn("Status", options=["Active", "Suspended"], required=True),
                 },
             )
-            if st.button("💾 Save Volunteers", type="primary"):
+            if st.button("💾 Save Volunteers", type="primary", key="save_volunteers_btn"):
                 overwrite_sheet_data(VOLUNTEERS_RANGE, [edited_vol.columns.tolist()] + edited_vol.fillna("").values.tolist())
                 clear_all_caches()
                 st.success("Volunteers database updated!")
@@ -1378,6 +1418,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
             if audience_mode.startswith("👥"):
                 default_recipients = list(all_active_emails)
+                mode_sig = "all_active"
             elif audience_mode.startswith("🎯"):
                 role_choices = st.multiselect(
                     "اختر الأدوار المطلوب مراسلتها:",
@@ -1431,7 +1472,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             broadcast_subject = st.text_input("Subject", key="broadcast_subj")
             broadcast_message = st.text_area("Message Body", height=150, key="broadcast_body")
 
-            if st.button("🚀 Send Broadcast", type="primary"):
+            if st.button("🚀 Send Broadcast", type="primary", key="send_broadcast_btn"):
                 if not selected_recipients:
                     st.error("❌ يرجى اختيار مستلم واحد على الأقل.")
                 elif not broadcast_subject.strip() or not broadcast_message.strip():
@@ -1451,7 +1492,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         st.divider()
         with st.expander("🚨 Automated Overdue Nudges"):
             st.write("Scan the active pipeline and email anyone who has missed their phase deadline.")
-            if st.button("🔔 Send Overdue Reminders", type="primary"):
+            if st.button("🔔 Send Overdue Reminders", type="primary", key="send_overdue_btn"):
                 with st.spinner("Scanning deadlines..."):
                     active = [t for t in fetch_assignments() if t.get("status") not in [STATUS_SUBMITTED, STATUS_REC_COMPLETED]]
                     overdue_outbox = []
@@ -1489,16 +1530,16 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         st.subheader("🤖 Automated Edition Prep-Bot")
         with st.container(border=True):
             c_link, c_year, c_month = st.columns([3, 1, 1])
-            raw_link = c_link.text_input("🔗 Raw Folder Link (Google Drive):")
+            raw_link = c_link.text_input("🔗 Raw Folder Link (Google Drive):", key="prep_raw_link")
             years = [str(y) for y in range(datetime.now().year - 1, datetime.now().year + 3)]
-            sel_year = c_year.selectbox("Year:", years, index=1)
+            sel_year = c_year.selectbox("Year:", years, index=1, key="prep_year_sel")
             months = [
                 "1 - January", "2 - February", "3 - March", "4 - April", "5 - May", "6 - June",
                 "7 - July", "8 - August", "9 - September", "10 - October", "11 - November", "12 - December",
             ]
-            sel_month = c_month.selectbox("Month:", months)
+            sel_month = c_month.selectbox("Month:", months, key="prep_month_sel")
 
-            if st.button("🚀 Trigger Preparation Bot", type="primary", use_container_width=True):
+            if st.button("🚀 Trigger Preparation Bot", type="primary", use_container_width=True, key="prep_trigger_btn"):
                 gas_webhook_url = st.secrets.get("GAS_WEBAPP_URL", "")
                 gas_token = st.secrets.get("GAS_ACCESS_TOKEN", "")
                 if not raw_link:
@@ -1516,25 +1557,38 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 "token": gas_token,
                             }
                             response = requests.post(gas_webhook_url, json=payload, timeout=15)
-                            if response.status_code == 200 and response.json().get("status") == "success":
-                                st.success(f"✅ {response.json().get('message')}")
+                            try:
+                                res_json = response.json()
+                            except ValueError:
+                                res_json = {}
+                            if response.status_code == 200 and res_json.get("status") == "success":
+                                st.success(f"✅ {res_json.get('message', 'Prep-Bot triggered!')}")
                             else:
-                                st.error(f"⚠️ Error: {response.json().get('message', 'Unknown API Error')}")
+                                st.error(f"⚠️ Error (HTTP {response.status_code}): {res_json.get('message', 'Unknown API Error')}")
                         except Exception as e:
                             st.error(f"Connection Error: {e}")
 
         st.divider()
         st.subheader("Live Terminology Editor")
         try:
-            res = sheets_service.spreadsheets().values().get(spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=GLOSSARY_RANGE).execute()
+            res = sheets_service.spreadsheets().values().get(
+                spreadsheetId=GLOSSARY_SPREADSHEET_ID,
+                range=GLOSSARY_RANGE,
+            ).execute()
             glos_data = res.get("values", [])
             headers = ["ID", "Category", "English", "Arabic"]
-            rows_to_display = glos_data[1:] if (glos_data and len(glos_data[0]) == 4 and not glos_data[0][0].isdigit()) else glos_data
-            cleaned_rows = [list(row) + [""] * (4 - len(row)) for row in rows_to_display] or [["1", "General", "", ""]]
+            has_header = bool(glos_data and len(glos_data[0]) >= 3 and not str(glos_data[0][0]).strip().isdigit())
+            rows_to_display = glos_data[1:] if has_header else glos_data
+            cleaned_rows = [(list(row) + [""] * 4)[:4] for row in rows_to_display] or [["1", "General", "", ""]]
 
             df_glos = pd.DataFrame(cleaned_rows, columns=headers)
-            edited_glos = st.data_editor(df_glos, num_rows="dynamic", use_container_width=True)
-            if st.button("💾 Sync Glossary to AI", type="primary"):
+            edited_glos = st.data_editor(
+                df_glos,
+                num_rows="dynamic",
+                use_container_width=True,
+                key="glossary_data_editor",
+            )
+            if st.button("💾 Sync Glossary to AI", type="primary", key="sync_glossary_btn"):
                 overwrite_sheet_data(GLOSSARY_RANGE, [edited_glos.columns.tolist()] + edited_glos.fillna("").values.tolist())
                 clear_all_caches()
                 st.success("Glossary synced successfully!")
@@ -1543,7 +1597,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
         st.divider()
         st.subheader("🧹 Emergency Session Reset")
-        if st.button("⚠️ Force Clear All Active Sessions", type="primary"):
+        if st.button("⚠️ Force Clear All Active Sessions", type="primary", key="clear_sessions_btn"):
             try:
                 clear_all_sessions()
                 st.session_state.clear()
@@ -1590,7 +1644,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 if not st.session_state.get("source_file_id") and st.session_state.get("app_mode") != "Coordinator Hub":
     col_t, col_l = st.columns([5, 1])
     col_t.title("⚙ Arabic Essay Service Portal")
-    if col_l.button("🚪 Logout", use_container_width=True):
+    if col_l.button("🚪 Logout", use_container_width=True, key="vol_logout_btn"):
         st.session_state.clear()
         st.rerun()
 
@@ -1618,7 +1672,7 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
         for task_idx, task in enumerate(my_tasks):
             with st.container(border=True):
                 c1, c2 = st.columns([4, 1.2])
-                cur_s = task.get("status")
+                cur_s = task.get("status", "")
                 task_mode = task.get("task_mode")
                 task_uid = f"{task.get('doc_id')}_{task.get('row_index', task_idx)}_{task_mode}_{task_idx}"
 
@@ -1657,6 +1711,7 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
                         st.session_state["source_file_id"] = task.get("doc_id")
                         st.session_state["session_row_index"] = None
                         st.session_state["processed_data"] = None
+                        st.session_state["review_unlocked"] = False
                         st.rerun()
     st.stop()
 
@@ -1675,7 +1730,7 @@ file_id = task.get("doc_id")
 if app_mode == "Recorder Mode":
     c1, c2 = st.columns([5, 1])
     c1.markdown(f"## 🎙️ Recording Studio: `{task.get('doc_name')}`")
-    if c2.button("⬅️ Back to Inbox", use_container_width=True):
+    if c2.button("⬅️ Back to Inbox", use_container_width=True, key="rec_back_btn"):
         st.session_state.update({
             "active_task": None, "source_file_id": None,
             "session_row_index": None, "app_mode": "Volunteer Dashboard",
@@ -1689,19 +1744,26 @@ if app_mode == "Recorder Mode":
         st.error("⚠️ تنبيه: هذا الملف في Google Drive لا يحتوي على نص عربي بعد! يرجى إبلاغ المدير.")
         st.stop()
 
+    reset_key = f"rec_reset_{file_id}"
+    rec_gen = st.session_state.get(reset_key, 0)
+
     st.markdown("<div class='sticky-recorder'>", unsafe_allow_html=True)
     c_rec, c_up = st.columns(2)
-    recorded_audio = c_rec.audio_input("🎙️ Record from mic:", key=f"mic_{file_id}")
-    uploaded_audio = c_up.file_uploader("📂 Upload audio (MP3/WAV):", type=["mp3", "wav", "m4a"], key=f"up_{file_id}")
+    recorded_audio = c_rec.audio_input("🎙️ Record from mic:", key=f"mic_{file_id}_{rec_gen}")
+    uploaded_audio = c_up.file_uploader("📂 Upload audio (MP3/WAV/M4A):", type=["mp3", "wav", "m4a"], key=f"up_{file_id}_{rec_gen}")
     final_audio = recorded_audio or uploaded_audio
 
     if final_audio:
         st.audio(final_audio)
         btn1, btn2 = st.columns([3, 1])
         with btn1:
-            if st.button("🚀 Upload & Complete Task", type="primary", use_container_width=True):
+            if st.button("🚀 Upload & Complete Task", type="primary", use_container_width=True, key="rec_upload_btn"):
                 with st.spinner("Converting to MP3 & Uploading to Drive..."):
-                    file_link = upload_audio_to_drive(final_audio, task.get("doc_name"), st.session_state.get("active_task_parent_folder", ""))
+                    file_link = upload_audio_to_drive(
+                        final_audio,
+                        task.get("doc_name"),
+                        st.session_state.get("active_task_parent_folder", ""),
+                    )
                     if file_link:
                         update_assignment_audio_link(file_id, file_link)
                         update_assignment_status(file_id, STATUS_REC_COMPLETED)
@@ -1721,9 +1783,8 @@ if app_mode == "Recorder Mode":
         with btn2:
             with st.popover("🗑️ حذف التسجيل", use_container_width=True):
                 st.warning("هل أنت متأكد من حذف هذا التسجيل؟")
-                if st.button("نعم، احذف", type="primary", use_container_width=True):
-                    st.session_state.pop(f"mic_{file_id}", None)
-                    st.session_state.pop(f"up_{file_id}", None)
+                if st.button("نعم، احذف", type="primary", use_container_width=True, key="rec_confirm_del_btn"):
+                    st.session_state[reset_key] = rec_gen + 1
                     st.rerun()
 
     st.markdown("</div>", unsafe_allow_html=True)
@@ -1742,6 +1803,7 @@ def sync_ui_widgets_to_state():
             if c_key in st.session_state:
                 item["is_approved"] = st.session_state[c_key]
 
+
 def flush_and_save_draft():
     sync_ui_widgets_to_state()
     data = st.session_state.get("processed_data")
@@ -1756,12 +1818,13 @@ def flush_and_save_draft():
         )
     return True
 
+
 glossary_pairs = fetch_glossary_pairs()
 c1, c2 = st.columns([3.5, 2.5])
 c1.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
 with c2:
     b_col, s_col, g_col = st.columns([1, 1.1, 1.3])
-    if b_col.button("⬅️ Back", use_container_width=True):
+    if b_col.button("⬅️ Back", use_container_width=True, key="ws_back_btn"):
         if st.session_state.get("processed_data") is not None and st.session_state.get("session_row_index"):
             flush_and_save_draft()
             release_lock_keep_draft(file_id, st.session_state.get("session_row_index"))
@@ -1770,7 +1833,7 @@ with c2:
             "session_row_index": None, "review_unlocked": False, "app_mode": "Volunteer Dashboard",
         })
         st.rerun()
-    if s_col.button("💾 Save Draft", use_container_width=True):
+    if s_col.button("💾 Save Draft", use_container_width=True, key="ws_save_draft_btn"):
         if flush_and_save_draft():
             st.toast("Draft saved successfully!", icon="💾")
     if glossary_pairs:
@@ -1778,7 +1841,7 @@ with c2:
     else:
         g_col.warning("⚠️ No Glossary")
 
-if not st.session_state.get("processed_data"):
+if st.session_state.get("processed_data") is None:
     lock = manage_document_lock(file_id, st.session_state.get("user_email"), expected_mode=app_mode)
     if lock["status"] == "blocked":
         st.error(f"🛑 **Locked:** by `{lock.get('locked_by')}`.")
@@ -1823,6 +1886,11 @@ if not st.session_state.get("processed_data"):
         if errs:
             st.session_state["last_ai_error"] = errs[-1]
 
+        if not processed_results:
+            err_msg = errs[-1] if errs else "لم يتمكن محرك الذكاء الاصطناعي من تجهيز الفقرات (تحقق من مفاتيح GEMINI_API_KEYS)."
+            st.error(f"❌ تعذّرت معالجة المقالة: `{err_msg}`")
+            st.stop()
+
         if any(re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", ""))) for item in processed_results):
             save_draft_to_sheet(
                 file_id, st.session_state.get("user_email"),
@@ -1831,17 +1899,18 @@ if not st.session_state.get("processed_data"):
         st.session_state["processed_data"] = processed_results
         st.rerun()
 
-empty_segments_count = sum(1 for item in st.session_state.get("processed_data", []) if not is_segment_complete(item))
+processed_segments = st.session_state.get("processed_data") or []
+empty_segments_count = sum(1 for item in processed_segments if not is_segment_complete(item))
 if empty_segments_count > 0:
     err_detail = st.session_state.get("last_ai_error", "")
     st.warning(f"⚠️ توجد {empty_segments_count} فقرة لم تكتمل ترجمتها.")
     if err_detail:
         st.error(f"سبب توقف الذكاء الاصطناعي: `{err_detail}`")
-    if st.button("🔄 إعادة توليد الفقرات الفارغة بالذكاء الاصطناعي", type="primary"):
+    if st.button("🔄 إعادة توليد الفقرات الفارغة بالذكاء الاصطناعي", type="primary", key="ws_retry_empty_btn"):
         with st.spinner("جاري إعادة معالجة الفقرات الفارغة..."):
             errs = []
             st.session_state["processed_data"] = retry_incomplete_segments(
-                st.session_state["processed_data"], app_mode, glossary_pairs, error_sink=errs,
+                processed_segments, app_mode, glossary_pairs, error_sink=errs,
             )
             if errs:
                 st.session_state["last_ai_error"] = errs[-1]
@@ -1851,7 +1920,7 @@ if empty_segments_count > 0:
 approved_count, finalized_paragraphs, state_modified = 0, [], False
 st.divider()
 
-for i, item in enumerate(st.session_state.get("processed_data", [])):
+for i, item in enumerate(processed_segments):
     seg_id = item.get("id", i + 1)
     with st.container(border=True):
         if app_mode == "Translator Mode":
@@ -1860,7 +1929,13 @@ for i, item in enumerate(st.session_state.get("processed_data", [])):
             c_en.info(item.get("english", ""))
             if item.get("glossary_notes") and item.get("glossary_notes") != "None":
                 c_en.caption(f"💡 {item.get('glossary_notes')}")
-            final_text = c_ar.text_area("Final text", value=item.get("user_arabic", ""), height=120, key=f"edit_{file_id}_{i}", label_visibility="collapsed")
+            final_text = c_ar.text_area(
+                "Final text",
+                value=item.get("user_arabic", ""),
+                height=120,
+                key=f"edit_{file_id}_{i}",
+                label_visibility="collapsed",
+            )
             if final_text != item.get("user_arabic"):
                 item["user_arabic"] = final_text
                 state_modified = True
@@ -1871,7 +1946,13 @@ for i, item in enumerate(st.session_state.get("processed_data", [])):
             c_en.info(item.get("english", ""))
             c_ar.markdown(generate_html_diff(item.get("original_arabic", ""), item.get("suggested_arabic", "")), unsafe_allow_html=True)
             c_ar.expander("💡 Reasoning").write(item.get("reasoning", ""))
-            final_text = c_ar.text_area("Final Output", value=item.get("user_arabic", ""), height=120, key=f"edit_ar_{file_id}_{i}", label_visibility="collapsed")
+            final_text = c_ar.text_area(
+                "Final Output",
+                value=item.get("user_arabic", ""),
+                height=120,
+                key=f"edit_ar_{file_id}_{i}",
+                label_visibility="collapsed",
+            )
             if final_text != item.get("user_arabic"):
                 item["user_arabic"] = final_text
                 state_modified = True
@@ -1887,11 +1968,11 @@ for i, item in enumerate(st.session_state.get("processed_data", [])):
 if state_modified:
     save_draft_to_sheet(
         file_id, st.session_state.get("user_email"),
-        st.session_state.get("session_row_index"), st.session_state.get("processed_data"), mode=app_mode,
+        st.session_state.get("session_row_index"), processed_segments, mode=app_mode,
     )
 
 st.divider()
-total_segments = len(st.session_state.get("processed_data", []))
+total_segments = len(processed_segments)
 st.write(f"### **Approved Segments: {approved_count} / {total_segments}**")
 
 if approved_count == total_segments and total_segments > 0:
@@ -1900,11 +1981,11 @@ if approved_count == total_segments and total_segments > 0:
         st.session_state["review_unlocked"] = False
     if not st.session_state["review_unlocked"]:
         st.error("🚨 **CRITICAL STEP:** Verify narrative flow.")
-        if st.button("👀 Confirm final text"):
+        if st.button("👀 Confirm final text", key="ws_confirm_flow_btn"):
             st.session_state["review_unlocked"] = True
             st.rerun()
     else:
-        if st.button("🚀 Push to Drive & Conclude", type="primary", use_container_width=True):
+        if st.button("🚀 Push to Drive & Conclude", type="primary", use_container_width=True, key="ws_push_drive_btn"):
             if st.session_state.get(f"pushing_{file_id}"):
                 st.stop()
             st.session_state[f"pushing_{file_id}"] = True
