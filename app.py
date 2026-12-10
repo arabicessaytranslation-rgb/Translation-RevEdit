@@ -973,7 +973,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             m4.metric("🔵 تدقيق", sum(1 for t in active_tasks if get_phase_from_status(t.get("status")) == "Review"))
             m5.metric("🟢 جاهز للتسليم", len(ready_tasks))
 
-            # Live workload distribution summary bar
             c_trans_load = Counter(format_vol_name(t.get("translator")) for t in active_tasks if t.get("translator"))
             c_rev_load = Counter(format_vol_name(t.get("reviewer")) for t in active_tasks if t.get("reviewer"))
             c_rec_load = Counter(
@@ -1035,7 +1034,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             else:
                 with st.form("pipeline_matrix_form", border=False):
                     top_save_col, top_mail_col = st.columns([2.2, 2.8])
-                    save_top = top_save_col.form_submit_button("💾 حفظ جميع التعديلات في المصفوفة", type="primary", use_container_width=True)
+                    save_top = top_save_col.form_submit_button("💾 حفظ التعديلات الآن", type="primary", use_container_width=True)
                     send_auto_emails = top_mail_col.checkbox(
                         "📧 إرسال إيميلات التعيين/الإلغاء تلقائياً لأصحاب المرحلة النشطة عند التغيير",
                         value=True,
@@ -1067,7 +1066,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
                         with st.container(border=True):
-                            # ROW 1 (RTL): Stage (left) | Article Title + Pills (middle) | Article # Label (right)
                             h_stage, h_title, h_lbl = st.columns([2.6, 5.2, 1.0])
                             stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
                             new_s = h_stage.selectbox(
@@ -1091,7 +1089,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 unsafe_allow_html=True,
                             )
 
-                            # ROW 2 (RTL): Recorder (left) | Reviewer (middle) | Translator (right) | "الخدم" label (far right)
                             c_rec, c_rev, c_tr, c_lbl_vol = st.columns([2.6, 2.6, 2.6, 1.0])
 
                             cur_t = t.get("translator", "")
@@ -1138,7 +1135,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             with c_lbl_vol:
                                 st.markdown("<div style='height:34px;'></div><div class='mx-row-label'>الخدم</div>", unsafe_allow_html=True)
 
-                            # ROW 3 (RTL): Recording Date (left) | Review Date (middle) | Translation Date (right) | "تاريخ التسليم" label (far right)
                             d_rec, d_rev, d_tr, d_lbl_date = st.columns([2.6, 2.6, 2.6, 1.0])
                             orig_t_date = parse_sheet_date(t.get("t_due", ""))
                             orig_r_date = parse_sheet_date(t.get("r_due", ""))
@@ -1253,7 +1249,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             is_part = bool(s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "partial")
                             review_action_tasks.append((t_idx, t, s_info, is_part))
 
-                with st.expander(f"🛠️ إجراءات متقدمة (تجهيز التدقيق بالذكاء الاصطناعي / فك أقفال الجلسات)", expanded=bool(review_action_tasks)):
+                with st.expander("🛠️ إجراءات متقدمة (تجهيز التدقيق بالذكاء الاصطناعي / فك أقفال الجلسات)", expanded=bool(review_action_tasks)):
                     if review_action_tasks:
                         st.markdown("**⚡ مقالات في مرحلة التدقيق تحتاج تجهيزاً مسبقاً:**")
                         for t_idx, t, s_info, is_part in review_action_tasks:
