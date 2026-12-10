@@ -1,3 +1,4 @@
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from email.message import EmailMessage
@@ -501,7 +502,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                             with ThreadPoolExecutor(max_workers=max_w) as executor:
                                                 pending_futs = {executor.submit(_article_worker, j): j for j in work_queue}
                                                 while pending_futs:
-                                                    # Live per-batch progress updates strictly on main thread
                                                     while not event_queue.empty():
                                                         try:
                                                             b_doc, b_cur, b_tot, b_mod = event_queue.get_nowait()
@@ -573,9 +573,10 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                         st.rerun()
 
                                 # PER-ARTICLE CARDS WITH PREVIEW & SINGLE TRANSLATE
-                                for d in valid_docs:
+                                for d_idx, d in enumerate(valid_docs):
                                     d_id = d["id"]
                                     d_name = d["name"]
+                                    d_uid = f"{d_id}_{d_idx}"
                                     sess_info = sessions_map.get(d_id)
                                     is_trans_session = sess_info and sess_info.get("mode") in ["Translator Mode", ""]
                                     d_status = sess_info["draft_status"] if is_trans_session else "empty"
@@ -599,7 +600,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                 f"⚠️ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
                                                 f"`ترجمة ناقصة ({done_c}/{tot_c} فقرة)`"
                                             )
-                                            if p_col2.button("🔄 إكمال الناقص", key=f"pre_retry_{d_id}", type="primary", use_container_width=True):
+                                            if p_col2.button("🔄 إكمال الناقص", key=f"pre_retry_{d_uid}", type="primary", use_container_width=True):
                                                 st.session_state["auto_dispatch_open"] = True
                                                 st.session_state["staging_proposal"] = None
                                                 row_idx, locked_by = ensure_session_row_for_admin(d_id)
@@ -628,7 +629,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                 st.rerun()
                                         else:
                                             p_col1.markdown(f"⚪ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; `غير مترجمة بعد`")
-                                            if p_col2.button("⚡ ترجم المقالة", key=f"pre_trans_{d_id}", use_container_width=True):
+                                            if p_col2.button("⚡ ترجم المقالة", key=f"pre_trans_{d_uid}", use_container_width=True):
                                                 st.session_state["auto_dispatch_open"] = True
                                                 st.session_state["staging_proposal"] = None
                                                 row_idx, locked_by = ensure_session_row_for_admin(d_id)
@@ -840,7 +841,8 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 st.rerun()
 
                 st.markdown("---")
-                for rt in ready_tasks:
+                for rt_idx, rt in enumerate(ready_tasks):
+                    rt_uid = f"{rt.get('doc_id')}_{rt.get('row_index', rt_idx)}_{rt_idx}"
                     with st.container(border=True):
                         cd1, cd2 = st.columns([4, 1])
                         cd1.markdown(f"📄 **{rt.get('doc_name')}**")
@@ -848,7 +850,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                         if rt.get("audio_link"):
                             qa_links += f" &nbsp;|&nbsp; [🎧 Listen to Audio]({rt.get('audio_link')})"
                         cd1.caption(f"**QA Check:** {qa_links}")
-                        if cd2.button("Push to Client", key=f"push_{rt.get('doc_id')}"):
+                        if cd2.button("Push to Client", key=f"push_{rt_uid}"):
                             sub_id = extract_id_from_url(sub_link)
                             if not sub_id:
                                 st.error("Please paste a valid Google Drive Folder URL above.")
@@ -886,6 +888,19 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         if not active_tasks:
             st.info("لا توجد مقالات نشطة في خط العمل حالياً.")
         else:
+            doc_id_counts = Counter(t.get("doc_id") for t in active_tasks if t.get("doc_id"))
+            dup_rows = [
+                f"{t.get('doc_name')} (Row {t.get('row_index')})"
+                for t in active_tasks
+                if doc_id_counts.get(t.get("doc_id"), 0) > 1
+            ]
+            if dup_rows:
+                st.warning(
+                    "⚠️ تم اكتشاف صفوف مكررة في تاب Assignments داخل Google Sheets "
+                    "(تمت حماية البوابة من التوقف، ويُفضّل حذف الصف المكرر من الشيت): "
+                    + " ، ".join(dup_rows)
+                )
+
             m1, m2, m3, m4, m5 = st.columns(5)
             m1.metric("إجمالي النشط", len(active_tasks))
             m2.metric("🚨 يحتاج تدخل", len(needs_action_tasks))
@@ -912,7 +927,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             rec_opts = [""] + [e for e, d in vols.items() if "recorder" in d.get("role") and d.get("status", "").lower() == "active"]
 
             displayed_count = 0
-            for t in active_tasks:
+            for t_idx, t in enumerate(active_tasks):
                 overdue = is_task_overdue(t)
                 needs_action = overdue or t.get("status") == STATUS_REC_PENDING
                 is_ready = t.get("status") == STATUS_REC_COMPLETED
@@ -931,9 +946,12 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
                 displayed_count += 1
                 d_id = t.get("doc_id")
+                row_num = t.get("row_index", t_idx)
+                uid = f"{d_id}_{row_num}_{t_idx}"
                 cur_status = t.get("status")
                 cur_phase = get_phase_from_status(cur_status)
                 overdue_tag = " &nbsp; `🔴 متأخر`" if overdue else ""
+                dup_tag = f" &nbsp; `⚠️ صف مكرر #{row_num}`" if doc_id_counts.get(d_id, 0) > 1 else ""
 
                 sess_info = sessions_map.get(d_id)
                 ai_badge = ""
@@ -959,7 +977,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                 with st.container(border=True):
                     ci, ca = st.columns([4.1, 1.3])
                     with ci:
-                        st.markdown(f"**📄 [{t.get('doc_name')}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; `{get_status_badge(cur_status)}`{overdue_tag}{ai_badge}")
+                        st.markdown(f"**📄 [{t.get('doc_name')}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; `{get_status_badge(cur_status)}`{overdue_tag}{dup_tag}{ai_badge}")
                         st.caption(build_progress_line(t))
                     with ca:
                         with st.popover("⚙️ إدارة المقالة", use_container_width=True):
@@ -969,34 +987,34 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 stage_options,
                                 index=stage_options.index(cur_status),
                                 format_func=lambda s: f"{s} (تلقائية - حالية)" if (s == cur_status and s not in ADMIN_STAGES) else s,
-                                key=f"s_{d_id}",
+                                key=f"s_{uid}",
                             )
 
                             ct1, ct2 = st.columns([2, 1])
                             cur_t = t.get("translator") if t.get("translator") in t_opts else ""
-                            new_t = ct1.selectbox("المترجم:", t_opts, index=t_opts.index(cur_t), format_func=lambda x: format_vol_name(x) if x else "AI Bypass / غير معين", key=f"t_{d_id}")
-                            t_date = ct2.date_input("موعد الترجمة:", value=parse_sheet_date(t.get("t_due", "")), key=f"tdue_{d_id}")
+                            new_t = ct1.selectbox("المترجم:", t_opts, index=t_opts.index(cur_t), format_func=lambda x: format_vol_name(x) if x else "AI Bypass / غير معين", key=f"t_{uid}")
+                            t_date = ct2.date_input("موعد الترجمة:", value=parse_sheet_date(t.get("t_due", "")), key=f"tdue_{uid}")
                             new_t_due = t_date.strftime("%b %d") if t_date else ""
 
                             cr1, cr2 = st.columns([2, 1])
                             cur_r = t.get("reviewer") if t.get("reviewer") in r_opts else ""
-                            new_r = cr1.selectbox("المدقق:", r_opts, index=r_opts.index(cur_r), format_func=lambda x: format_vol_name(x) if x else "غير معين", key=f"r_{d_id}")
-                            r_date = cr2.date_input("موعد التدقيق:", value=parse_sheet_date(t.get("r_due", "")), key=f"rdue_{d_id}")
+                            new_r = cr1.selectbox("المدقق:", r_opts, index=r_opts.index(cur_r), format_func=lambda x: format_vol_name(x) if x else "غير معين", key=f"r_{uid}")
+                            r_date = cr2.date_input("موعد التدقيق:", value=parse_sheet_date(t.get("r_due", "")), key=f"rdue_{uid}")
                             new_r_due = r_date.strftime("%b %d") if r_date else ""
 
-                            skip_audio = st.checkbox("🚫 إعفاء المقالة من التسجيل الصوتي", value=(t.get("recorder") == "SKIP_AUDIO"), key=f"skip_{d_id}")
+                            skip_audio = st.checkbox("🚫 إعفاء المقالة من التسجيل الصوتي", value=(t.get("recorder") == "SKIP_AUDIO"), key=f"skip_{uid}")
 
                             crec1, crec2 = st.columns([2, 1])
                             cur_rec = t.get("recorder") if t.get("recorder") in rec_opts else ""
-                            new_rec = crec1.selectbox("المسجل الصوتي:", rec_opts, index=rec_opts.index(cur_rec), format_func=lambda x: format_vol_name(x) if x else "غير معين", disabled=skip_audio, key=f"rec_{d_id}")
-                            rec_date = crec2.date_input("موعد التسجيل:", value=parse_sheet_date(t.get("rec_due", "")), disabled=skip_audio, key=f"recdue_{d_id}")
+                            new_rec = crec1.selectbox("المسجل الصوتي:", rec_opts, index=rec_opts.index(cur_rec), format_func=lambda x: format_vol_name(x) if x else "غير معين", disabled=skip_audio, key=f"rec_{uid}")
+                            rec_date = crec2.date_input("موعد التسجيل:", value=parse_sheet_date(t.get("rec_due", "")), disabled=skip_audio, key=f"recdue_{uid}")
                             new_rec_due = "" if skip_audio else (rec_date.strftime("%b %d") if rec_date else "")
 
                             c_save, c_unlock = st.columns(2)
-                            if c_save.button("💾 حفظ التعديلات", key=f"b_up_{d_id}", type="primary", use_container_width=True):
-                                if st.session_state.get(f"saving_{d_id}"):
+                            if c_save.button("💾 حفظ التعديلات", key=f"b_up_{uid}", type="primary", use_container_width=True):
+                                if st.session_state.get(f"saving_{uid}"):
                                     st.stop()
-                                st.session_state[f"saving_{d_id}"] = True
+                                st.session_state[f"saving_{uid}"] = True
                                 try:
                                     sent_count, _ = transition_task_and_notify(
                                         task=t, new_t=new_t, new_r=new_r, new_rec=new_rec, new_s=new_s,
@@ -1009,10 +1027,10 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                         st.toast("تم حفظ التعديلات بنجاح!", icon="✅")
                                     time.sleep(1.0)
                                 finally:
-                                    st.session_state[f"saving_{d_id}"] = False
+                                    st.session_state[f"saving_{uid}"] = False
                                 st.rerun()
 
-                            if c_unlock.button("🔓 فك القفل", key=f"unlock_{d_id}", use_container_width=True):
+                            if c_unlock.button("🔓 فك القفل", key=f"unlock_{uid}", use_container_width=True):
                                 admin_force_unlock(d_id)
                                 st.success("تم فك قفل الجلسة مع الحفاظ على المسودة!")
                                 time.sleep(0.8)
@@ -1020,7 +1038,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
                         if show_prewarm_review_btn:
                             rev_btn_label = "🔄 إكمال التدقيق" if is_partial_review else "⚡ تجهيز التدقيق"
-                            if st.button(rev_btn_label, key=f"prewarm_rev_{d_id}", use_container_width=True):
+                            if st.button(rev_btn_label, key=f"prewarm_rev_{uid}", use_container_width=True):
                                 row_idx, locked_by = ensure_session_row_for_admin(d_id)
                                 if locked_by:
                                     st.session_state["admin_ai_notice"] = ("warning", f"⚠️ المقالة مفتوحة حالياً لدى {locked_by}.")
@@ -1282,11 +1300,12 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
         st.success("🎉 You have no pending tasks in your queue. Great job!")
     else:
         vols = fetch_volunteers()
-        for task in my_tasks:
+        for task_idx, task in enumerate(my_tasks):
             with st.container(border=True):
                 c1, c2 = st.columns([4, 1.2])
                 cur_s = task.get("status")
                 task_mode = task.get("task_mode")
+                task_uid = f"{task.get('doc_id')}_{task.get('row_index', task_idx)}_{task_mode}_{task_idx}"
 
                 t_name = vols.get(task.get("translator", ""), {}).get("name", "AI Bypass")
                 r_name = vols.get(task.get("reviewer", ""), {}).get("name", "Pending")
@@ -1310,7 +1329,7 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
                 with c2:
                     st.write("")
                     btn_text = "🔄 Continue Working" if "Started" in cur_s else "🚀 Start Work"
-                    if st.button(btn_text, key=f"start_{task.get('doc_id')}", type="primary", use_container_width=True):
+                    if st.button(btn_text, key=f"start_{task_uid}", type="primary", use_container_width=True):
                         if cur_s == STATUS_TRANS_ASSIGNED:
                             update_assignment_status(task.get("doc_id"), STATUS_TRANS_STARTED)
                         elif cur_s in [STATUS_TRANS_COMPLETED, STATUS_REV_ASSIGNED]:
