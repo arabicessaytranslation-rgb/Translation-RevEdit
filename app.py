@@ -1606,4 +1606,355 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
         t_status = task.get("status")
         if task.get("translator") == usr_email and t_status in [STATUS_TRANS_ASSIGNED, STATUS_TRANS_STARTED]:
             my_tasks.append({**task, "task_mode": "Translator Mode"})
-        elif task.get("reviewer") == usr_email and t_status in [STATUS_TRANS_COMPLETED, STATUS_REV_ASSIGNED
+        elif task.get("reviewer") == usr_email and t_status in [STATUS_TRANS_COMPLETED, STATUS_REV_ASSIGNED, STATUS_REV_STARTED]:
+            my_tasks.append({**task, "task_mode": "Reviewer Mode"})
+        elif task.get("recorder") == usr_email and t_status in [STATUS_REC_PENDING, STATUS_REC_ASSIGNED, STATUS_REC_STARTED]:
+            my_tasks.append({**task, "task_mode": "Recorder Mode"})
+
+    if not my_tasks:
+        st.success("🎉 You have no pending tasks in your queue. Great job!")
+    else:
+        vols = fetch_volunteers()
+        for task_idx, task in enumerate(my_tasks):
+            with st.container(border=True):
+                c1, c2 = st.columns([4, 1.2])
+                cur_s = task.get("status")
+                task_mode = task.get("task_mode")
+                task_uid = f"{task.get('doc_id')}_{task.get('row_index', task_idx)}_{task_mode}_{task_idx}"
+
+                t_name = vols.get(task.get("translator", ""), {}).get("name", "AI Bypass")
+                r_name = vols.get(task.get("reviewer", ""), {}).get("name", "Pending")
+                rec_name = vols.get(task.get("recorder", ""), {}).get("name", "Pending Match")
+
+                if task_mode == "Translator Mode":
+                    due_str = task.get("t_due")
+                    roster_ui = f"👥 **Your Editor:** {r_name} &nbsp;|&nbsp; **Audio:** {rec_name}"
+                elif task_mode == "Reviewer Mode":
+                    due_str = task.get("r_due")
+                    roster_ui = f"👥 **Translated by:** {t_name} &nbsp;|&nbsp; **Audio:** {rec_name}"
+                else:
+                    due_str = task.get("rec_due")
+                    roster_ui = f"👥 **Translator:** {t_name} &nbsp;|&nbsp; **Editor:** {r_name}"
+
+                badge = "🟠" if "Assigned" in cur_s else ("🟡" if "Started" in cur_s else "⏳")
+                with c1:
+                    st.markdown(f"### 📄 **[{task.get('doc_name')}](https://docs.google.com/document/d/{task.get('doc_id')}/edit)**")
+                    st.caption(f"Current Stage: `{badge} {cur_s}` | **Phase Deadline:** `{due_str if due_str else 'N/A'}`")
+                    st.info(roster_ui)
+                with c2:
+                    st.write("")
+                    btn_text = "🔄 Continue Working" if "Started" in cur_s else "🚀 Start Work"
+                    if st.button(btn_text, key=f"start_{task_uid}", type="primary", use_container_width=True):
+                        if cur_s == STATUS_TRANS_ASSIGNED:
+                            update_assignment_status(task.get("doc_id"), STATUS_TRANS_STARTED)
+                        elif cur_s in [STATUS_TRANS_COMPLETED, STATUS_REV_ASSIGNED]:
+                            update_assignment_status(task.get("doc_id"), STATUS_REV_STARTED)
+                        elif cur_s in [STATUS_REC_PENDING, STATUS_REC_ASSIGNED]:
+                            update_assignment_status(task.get("doc_id"), STATUS_REC_STARTED)
+
+                        st.session_state["app_mode"] = task_mode
+                        st.session_state["active_task"] = task
+                        st.session_state["source_file_id"] = task.get("doc_id")
+                        st.session_state["session_row_index"] = None
+                        st.session_state["processed_data"] = None
+                        st.rerun()
+    st.stop()
+
+# ==========================================
+# 5. ACTIVE WORKSPACE
+# ==========================================
+app_mode = st.session_state.get("app_mode")
+task = st.session_state.get("active_task")
+if not task:
+    st.session_state["source_file_id"] = None
+    st.rerun()
+
+file_id = task.get("doc_id")
+
+# --- RECORDER WORKSPACE ---
+if app_mode == "Recorder Mode":
+    c1, c2 = st.columns([5, 1])
+    c1.markdown(f"## 🎙️ Recording Studio: `{task.get('doc_name')}`")
+    if c2.button("⬅️ Back to Inbox", use_container_width=True):
+        st.session_state.update({
+            "active_task": None, "source_file_id": None,
+            "session_row_index": None, "app_mode": "Volunteer Dashboard",
+        })
+        st.rerun()
+    st.markdown(f"[🔗 Open Original Document](https://docs.google.com/document/d/{file_id}/edit)")
+
+    paras = extract_text_from_drive(file_id)
+    ar_paras = [p.get("text", "") for p in (paras or []) if re.search(r"[\u0600-\u06FF]", p.get("text", ""))]
+    if not ar_paras:
+        st.error("⚠️ تنبيه: هذا الملف في Google Drive لا يحتوي على نص عربي بعد! يرجى إبلاغ المدير.")
+        st.stop()
+
+    st.markdown("<div class='sticky-recorder'>", unsafe_allow_html=True)
+    c_rec, c_up = st.columns(2)
+    recorded_audio = c_rec.audio_input("🎙️ Record from mic:", key=f"mic_{file_id}")
+    uploaded_audio = c_up.file_uploader("📂 Upload audio (MP3/WAV):", type=["mp3", "wav", "m4a"], key=f"up_{file_id}")
+    final_audio = recorded_audio or uploaded_audio
+
+    if final_audio:
+        st.audio(final_audio)
+        btn1, btn2 = st.columns([3, 1])
+        with btn1:
+            if st.button("🚀 Upload & Complete Task", type="primary", use_container_width=True):
+                with st.spinner("Converting to MP3 & Uploading to Drive..."):
+                    file_link = upload_audio_to_drive(final_audio, task.get("doc_name"), st.session_state.get("active_task_parent_folder", ""))
+                    if file_link:
+                        update_assignment_audio_link(file_id, file_link)
+                        update_assignment_status(file_id, STATUS_REC_COMPLETED)
+                        send_system_email(
+                            st.secrets.get("ADMIN_EMAIL", ""),
+                            f"🎙️ Audio Ready: {task.get('doc_name')}",
+                            f"Hello,\n\n{st.session_state.get('user_name')} has uploaded the MP3 audio for '{task.get('doc_name')}'. Ready for deployment.",
+                        )
+                        st.session_state.update({
+                            "active_task": None, "source_file_id": None,
+                            "session_row_index": None, "app_mode": "Volunteer Dashboard",
+                        })
+                        st.rerun()
+                    else:
+                        err_detail = st.session_state.get("last_audio_error", "")
+                        st.error(f"❌ فشل تحويل أو رفع الملف الصوتي إلى Google Drive. {err_detail}")
+        with btn2:
+            with st.popover("🗑️ حذف التسجيل", use_container_width=True):
+                st.warning("هل أنت متأكد من حذف هذا التسجيل؟")
+                if st.button("نعم، احذف", type="primary", use_container_width=True):
+                    st.session_state.pop(f"mic_{file_id}", None)
+                    st.session_state.pop(f"up_{file_id}", None)
+                    st.rerun()
+
+    st.markdown("</div>", unsafe_allow_html=True)
+    st.divider()
+    st.markdown(f"<div class='reading-mode'>{'<br><br>'.join(ar_paras)}</div>", unsafe_allow_html=True)
+    st.stop()
+
+# --- TRANSLATOR / REVIEWER WORKSPACE ---
+def sync_ui_widgets_to_state():
+    if st.session_state.get("processed_data"):
+        for i, item in enumerate(st.session_state["processed_data"]):
+            t_key = f"edit_{file_id}_{i}" if app_mode == "Translator Mode" else f"edit_ar_{file_id}_{i}"
+            c_key = f"chk_{file_id}_{i}"
+            if t_key in st.session_state:
+                item["user_arabic"] = st.session_state[t_key]
+            if c_key in st.session_state:
+                item["is_approved"] = st.session_state[c_key]
+
+def flush_and_save_draft():
+    sync_ui_widgets_to_state()
+    data = st.session_state.get("processed_data")
+    row_idx = st.session_state.get("session_row_index")
+    if row_idx and data and any(re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", ""))) for item in data):
+        return save_draft_to_sheet(
+            file_id,
+            st.session_state.get("user_email"),
+            row_idx,
+            data,
+            mode=app_mode,
+        )
+    return True
+
+glossary_pairs = fetch_glossary_pairs()
+c1, c2 = st.columns([3.5, 2.5])
+c1.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
+with c2:
+    b_col, s_col, g_col = st.columns([1, 1.1, 1.3])
+    if b_col.button("⬅️ Back", use_container_width=True):
+        if st.session_state.get("processed_data") is not None and st.session_state.get("session_row_index"):
+            flush_and_save_draft()
+            release_lock_keep_draft(file_id, st.session_state.get("session_row_index"))
+        st.session_state.update({
+            "active_task": None, "source_file_id": None, "processed_data": None,
+            "session_row_index": None, "review_unlocked": False, "app_mode": "Volunteer Dashboard",
+        })
+        st.rerun()
+    if s_col.button("💾 Save Draft", use_container_width=True):
+        if flush_and_save_draft():
+            st.toast("Draft saved successfully!", icon="💾")
+    if glossary_pairs:
+        g_col.success(f"📖 {len(glossary_pairs)} terms")
+    else:
+        g_col.warning("⚠️ No Glossary")
+
+if not st.session_state.get("processed_data"):
+    lock = manage_document_lock(file_id, st.session_state.get("user_email"), expected_mode=app_mode)
+    if lock["status"] == "blocked":
+        st.error(f"🛑 **Locked:** by `{lock.get('locked_by')}`.")
+        st.stop()
+    elif lock["status"] == "recovered":
+        st.session_state.update({"session_row_index": lock["row_index"], "processed_data": lock["data"]})
+        acquire_document_lock(file_id, st.session_state.get("user_email"), lock["row_index"])
+        st.success("⚡ مسودة الذكاء الاصطناعي جاهزة ومسترجعة فوراً — يمكنك البدء مباشرة.")
+    elif lock["status"] == "clear":
+        st.session_state["session_row_index"] = lock["row_index"]
+        acquire_document_lock(file_id, st.session_state.get("user_email"), lock["row_index"])
+        paras = extract_text_from_drive(file_id)
+        if not paras:
+            st.error("❌ تعذّر قراءة نص المقالة من Google Drive أو أن الملف فارغ.")
+            st.stop()
+
+        progress_bar = st.progress(0)
+        live_status = st.empty()
+        live_status.info("⏳ جاري معالجة المقالة عبر الذكاء الاصطناعي... يرجى الانتظار.")
+        errs = []
+
+        if app_mode == "Translator Mode":
+            processed_results, _ = run_translator_ai_pipeline(
+                paras, glossary_pairs,
+                on_batch_done=lambda cur, tot, m: (
+                    progress_bar.progress(cur / max(tot, 1)),
+                    live_status.info(f"⚡ الدفعة {cur}/{tot} ({m or 'جارٍ...'})..."),
+                ),
+                error_sink=errs,
+            )
+        else:
+            processed_results = run_reviewer_ai_pipeline(
+                paras, glossary_pairs,
+                existing_trans_segments=lock.get("pretranslated_segments"),
+                on_batch_done=lambda cur, tot, m: (
+                    progress_bar.progress(cur / max(tot, 1)),
+                    live_status.info(f"⚡ دفعة التدقيق {cur}/{tot} ({m or 'جارٍ...'})..."),
+                ),
+                error_sink=errs,
+            )
+
+        if errs:
+            st.session_state["last_ai_error"] = errs[-1]
+
+        if any(re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", ""))) for item in processed_results):
+            save_draft_to_sheet(
+                file_id, st.session_state.get("user_email"),
+                st.session_state.get("session_row_index"), processed_results, mode=app_mode,
+            )
+        st.session_state["processed_data"] = processed_results
+        st.rerun()
+
+empty_segments_count = sum(1 for item in st.session_state.get("processed_data", []) if not is_segment_complete(item))
+if empty_segments_count > 0:
+    err_detail = st.session_state.get("last_ai_error", "")
+    st.warning(f"⚠️ توجد {empty_segments_count} فقرة لم تكتمل ترجمتها.")
+    if err_detail:
+        st.error(f"سبب توقف الذكاء الاصطناعي: `{err_detail}`")
+    if st.button("🔄 إعادة توليد الفقرات الفارغة بالذكاء الاصطناعي", type="primary"):
+        with st.spinner("جاري إعادة معالجة الفقرات الفارغة..."):
+            errs = []
+            st.session_state["processed_data"] = retry_incomplete_segments(
+                st.session_state["processed_data"], app_mode, glossary_pairs, error_sink=errs,
+            )
+            if errs:
+                st.session_state["last_ai_error"] = errs[-1]
+            flush_and_save_draft()
+            st.rerun()
+
+approved_count, finalized_paragraphs, state_modified = 0, [], False
+st.divider()
+
+for i, item in enumerate(st.session_state.get("processed_data", [])):
+    seg_id = item.get("id", i + 1)
+    with st.container(border=True):
+        if app_mode == "Translator Mode":
+            st.markdown(f"### Segment {seg_id}")
+            c_en, c_ar = st.columns(2)
+            c_en.info(item.get("english", ""))
+            if item.get("glossary_notes") and item.get("glossary_notes") != "None":
+                c_en.caption(f"💡 {item.get('glossary_notes')}")
+            final_text = c_ar.text_area("Final text", value=item.get("user_arabic", ""), height=120, key=f"edit_{file_id}_{i}", label_visibility="collapsed")
+            if final_text != item.get("user_arabic"):
+                item["user_arabic"] = final_text
+                state_modified = True
+        else:
+            color = "🟢" if item.get("status") == "perfect" else ("🟡" if item.get("status") == "minor_edits" else "🔴")
+            st.markdown(f"### Segment {seg_id} | Status: {color} {item.get('status', 'minor_edits').upper()}")
+            c_en, c_ar = st.columns(2)
+            c_en.info(item.get("english", ""))
+            c_ar.markdown(generate_html_diff(item.get("original_arabic", ""), item.get("suggested_arabic", "")), unsafe_allow_html=True)
+            c_ar.expander("💡 Reasoning").write(item.get("reasoning", ""))
+            final_text = c_ar.text_area("Final Output", value=item.get("user_arabic", ""), height=120, key=f"edit_ar_{file_id}_{i}", label_visibility="collapsed")
+            if final_text != item.get("user_arabic"):
+                item["user_arabic"] = final_text
+                state_modified = True
+
+        chk = st.checkbox(f"✅ Approve Segment {seg_id}", key=f"chk_{file_id}_{i}", value=item.get("is_approved", False))
+        if chk != item.get("is_approved"):
+            item["is_approved"] = chk
+            state_modified = True
+        if chk:
+            approved_count += 1
+            finalized_paragraphs.append(final_text)
+
+if state_modified:
+    save_draft_to_sheet(
+        file_id, st.session_state.get("user_email"),
+        st.session_state.get("session_row_index"), st.session_state.get("processed_data"), mode=app_mode,
+    )
+
+st.divider()
+total_segments = len(st.session_state.get("processed_data", []))
+st.write(f"### **Approved Segments: {approved_count} / {total_segments}**")
+
+if approved_count == total_segments and total_segments > 0:
+    st.success("🎉 All segments approved!")
+    if "review_unlocked" not in st.session_state:
+        st.session_state["review_unlocked"] = False
+    if not st.session_state["review_unlocked"]:
+        st.error("🚨 **CRITICAL STEP:** Verify narrative flow.")
+        if st.button("👀 Confirm final text"):
+            st.session_state["review_unlocked"] = True
+            st.rerun()
+    else:
+        if st.button("🚀 Push to Drive & Conclude", type="primary", use_container_width=True):
+            if st.session_state.get(f"pushing_{file_id}"):
+                st.stop()
+            st.session_state[f"pushing_{file_id}"] = True
+
+            push_succeeded = False
+            try:
+                with st.spinner("Updating Google Doc safely..."):
+                    success, err_msg = push_to_drive_clean(file_id, finalized_paragraphs)
+                    if success and not verify_drive_has_arabic(file_id):
+                        success = False
+                        err_msg = "تعذّر التحقق من وجود النص العربي داخل ملف Google Drive بعد الرفع."
+
+                    if not success:
+                        st.error(f"❌ فشل رفع الترجمة إلى Google Drive: {err_msg}")
+                    else:
+                        fresh_assignments = fetch_assignments()
+                        fresh_task = next((t for t in fresh_assignments if t.get("doc_id") == file_id), task)
+                        t_email, r_email, rec_email = fresh_task.get("translator", ""), fresh_task.get("reviewer", ""), fresh_task.get("recorder", "")
+
+                        if app_mode == "Translator Mode":
+                            new_status = STATUS_REV_ASSIGNED if r_email else STATUS_TRANS_COMPLETED
+                            if new_status == STATUS_REV_ASSIGNED:
+                                vols = fetch_volunteers()
+                                send_bulk_system_emails([format_role_notification_email(
+                                    r_email, fresh_task.get("doc_name"), file_id, "Review",
+                                    vols.get(t_email, {}).get("name", ""), vols.get(r_email, {}).get("name", ""),
+                                    vols.get(rec_email, {}).get("name", ""), fresh_task.get("r_due", ""),
+                                )])
+                        else:
+                            if rec_email == "SKIP_AUDIO":
+                                new_status = STATUS_REC_COMPLETED
+                            else:
+                                new_status = STATUS_REC_ASSIGNED if rec_email else STATUS_REC_PENDING
+                            if new_status == STATUS_REC_ASSIGNED:
+                                vols = fetch_volunteers()
+                                send_bulk_system_emails([format_role_notification_email(
+                                    rec_email, fresh_task.get("doc_name"), file_id, "Recording",
+                                    vols.get(t_email, {}).get("name", ""), vols.get(r_email, {}).get("name", ""),
+                                    vols.get(rec_email, {}).get("name", ""), fresh_task.get("rec_due", ""),
+                                )])
+
+                        update_assignment_status(file_id, new_status)
+                        release_document_lock(st.session_state.get("session_row_index"))
+                        push_succeeded = True
+            finally:
+                st.session_state[f"pushing_{file_id}"] = False
+
+            if push_succeeded:
+                st.session_state.update({
+                    "active_task": None, "source_file_id": None, "processed_data": None,
+                    "session_row_index": None, "review_unlocked": False, "app_mode": "Volunteer Dashboard",
+                })
+                st.rerun()
