@@ -2,9 +2,15 @@ import base64
 from datetime import datetime
 import difflib
 from email.message import EmailMessage
+import gc
 import json
+import os
 import re
+import shutil
 import smtplib
+import subprocess
+import tempfile
+import threading
 import time
 
 from google.oauth2 import service_account
@@ -26,6 +32,7 @@ DOC_SEPARATOR = "--- Original English Document ---"
 
 LOCK_TIMEOUT_SECONDS = 14400
 ADMIN_REFRESH_COOLDOWN_SECONDS = 600
+SMTP_TIMEOUT_SECONDS = 10
 
 STATUS_TRANS_ASSIGNED = "Translation Assigned"
 STATUS_TRANS_STARTED = "Translation Started"
@@ -48,8 +55,11 @@ ADMIN_STAGES = [
     STATUS_SUBMITTED,
 ]
 
+_THREAD_LOCAL = threading.local()
+_EMAIL_REGEX = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+
 # ==========================================
-# 2. GOOGLE API CLIENTS & CACHE CONTROL
+# 2. THREAD-SAFE GOOGLE API CLIENTS & CACHE CONTROL
 # ==========================================
 @st.cache_resource
 def _get_credentials():
@@ -71,12 +81,26 @@ def _build_fresh_google_services():
         build("sheets", "v4", credentials=credentials, cache_discovery=False),
     )
 
-@st.cache_resource
+def _reset_thread_google_services():
+    for attr in ("docs_svc", "drive_svc", "sheets_svc"):
+        if hasattr(_THREAD_LOCAL, attr):
+            delattr(_THREAD_LOCAL, attr)
+
 def get_google_services():
+    """Returns per-thread Google API clients to eliminate httplib2 socket collisions across concurrent users."""
     try:
-        return _build_fresh_google_services()
+        if not getattr(_THREAD_LOCAL, "sheets_svc", None):
+            docs_svc, drive_svc, sheets_svc = _build_fresh_google_services()
+            _THREAD_LOCAL.docs_svc = docs_svc
+            _THREAD_LOCAL.drive_svc = drive_svc
+            _THREAD_LOCAL.sheets_svc = sheets_svc
+        return _THREAD_LOCAL.docs_svc, _THREAD_LOCAL.drive_svc, _THREAD_LOCAL.sheets_svc
     except Exception as e:
-        st.error(f"Google Auth Error: {e}")
+        _reset_thread_google_services()
+        try:
+            st.error(f"Google Auth Error: {e}")
+        except Exception:
+            pass
         return None, None, None
 
 def clear_all_caches():
@@ -175,40 +199,103 @@ def generate_html_diff(original, suggested):
     return " ".join(html)
 
 # ==========================================
-# 4. SYSTEM EMAILS & CENTRALIZED TRANSITIONS
+# 4. POOLED & VALIDATED SYSTEM EMAILS
 # ==========================================
+def _is_valid_email(addr: str) -> bool:
+    if not addr or not isinstance(addr, str):
+        return False
+    return bool(_EMAIL_REGEX.match(addr.strip()))
+
 def send_system_email(to_email, subject, body):
-    if not to_email:
-        return
-    try:
-        msg = EmailMessage()
-        msg.set_content(body)
-        msg["Subject"] = subject
-        msg["From"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
-        msg["To"] = to_email
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
-            server.login(st.secrets.get("SMTP_EMAIL"), st.secrets.get("SMTP_PASSWORD"))
-            server.send_message(msg)
-    except Exception as e:
-        print(f"Failed to send email to {to_email}: {e}")
+    sent_cnt, errs = send_bulk_system_emails([{"to": to_email, "subject": subject, "body": body}])
+    return sent_cnt > 0, (errs[0] if errs else "")
 
 def send_bulk_system_emails(messages):
+    """Sends multiple emails over a single pooled SMTP_SSL connection with strict validation and 10s timeout."""
     if not messages:
-        return
+        return 0, []
+
+    smtp_user = str(st.secrets.get("SMTP_EMAIL", "")).strip()
+    smtp_pass = str(st.secrets.get("SMTP_PASSWORD", "")).strip()
+    if not _is_valid_email(smtp_user) or not smtp_pass:
+        return 0, ["بيانات SMTP_EMAIL أو SMTP_PASSWORD غير مكتملة في Streamlit Secrets."]
+
+    valid_msgs = []
+    errors = []
+    for m in messages:
+        to_addr = str(m.get("to", "")).strip()
+        if not to_addr:
+            continue
+        if not _is_valid_email(to_addr):
+            errors.append(f"عنوان بريد غير صالح تم تخطيه: '{to_addr}'")
+            continue
+        valid_msgs.append({
+            "to": to_addr,
+            "subject": str(m.get("subject", "")).strip(),
+            "body": str(m.get("body", "")),
+        })
+
+    if not valid_msgs:
+        return 0, errors
+
+    sent_count = 0
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=25) as server:
-            server.login(st.secrets.get("SMTP_EMAIL"), st.secrets.get("SMTP_PASSWORD"))
-            for m in messages:
-                if not m.get("to"):
-                    continue
-                msg = EmailMessage()
-                msg.set_content(m["body"])
-                msg["Subject"] = m["subject"]
-                msg["From"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
-                msg["To"] = m["to"]
-                server.send_message(msg)
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SECONDS) as server:
+            server.login(smtp_user, smtp_pass)
+            for m in valid_msgs:
+                try:
+                    msg = EmailMessage()
+                    msg.set_content(m["body"])
+                    msg["Subject"] = m["subject"]
+                    msg["From"] = smtp_user
+                    msg["To"] = m["to"]
+                    server.send_message(msg)
+                    sent_count += 1
+                except Exception as item_err:
+                    errors.append(f"{m['to']}: {item_err}")
+    except Exception as conn_err:
+        errors.append(f"خطأ اتصال SMTP: {conn_err}")
+
+    return sent_count, errors
+
+def send_bcc_broadcast(recipients, subject, body):
+    """Validates recipient emails and dispatches a single BCC broadcast with 10s SMTP timeout."""
+    smtp_user = str(st.secrets.get("SMTP_EMAIL", "")).strip()
+    smtp_pass = str(st.secrets.get("SMTP_PASSWORD", "")).strip()
+    if not _is_valid_email(smtp_user) or not smtp_pass:
+        return 0, "بيانات SMTP_EMAIL أو SMTP_PASSWORD غير مكتملة في Streamlit Secrets."
+
+    clean_bcc = []
+    invalid_addrs = []
+    seen = set()
+    for raw in recipients or []:
+        addr = str(raw).strip().lower()
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        if _is_valid_email(addr):
+            clean_bcc.append(addr)
+        else:
+            invalid_addrs.append(addr)
+
+    if invalid_addrs:
+        return 0, f"عناوين بريد غير صالحة في قائمة المستلمين: {', '.join(invalid_addrs)}"
+    if not clean_bcc:
+        return 0, "لا يوجد أي عنوان بريد إلكتروني صالح للإرسال."
+
+    try:
+        msg = EmailMessage()
+        msg.set_content(f"12-Step Translation Project Update:\n\n{body}")
+        msg["Subject"] = f"[Coordinator Hub] {subject}"
+        msg["From"] = smtp_user
+        msg["To"] = smtp_user
+        msg["Bcc"] = ", ".join(clean_bcc)
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SECONDS) as server:
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+        return len(clean_bcc), ""
     except Exception as e:
-        print(f"Bulk email failed: {e}")
+        return 0, str(e)
 
 def format_cancellation_email(target_email, doc_name, role):
     subject = f"⚪ Task Reassigned: {doc_name}"
@@ -254,6 +341,7 @@ def transition_task_and_notify(
     skip_audio,
     vols,
     send_emails=True,
+    email_outbox=None,
 ):
     """Single source of truth for admin task updates, session unlocking, and strictly active-phase emails."""
     d_id = task.get("doc_id")
@@ -288,7 +376,6 @@ def transition_task_and_notify(
     emails_to_send = []
     should_unlock = False
 
-    # 1. Cancellation emails: strictly for the active-phase volunteer being replaced
     if new_t != old_t and old_t and old_phase == "Translation":
         emails_to_send.append(format_cancellation_email(old_t, doc_name, "Translation"))
         should_unlock = True
@@ -309,7 +396,6 @@ def transition_task_and_notify(
     if phase_switched:
         should_unlock = True
 
-    # 2. New task notifications: strictly for the active new_phase owner (never future phases)
     if new_phase == "Translation" and new_t and (new_t != old_t or phase_switched):
         emails_to_send.append(format_role_notification_email(new_t, doc_name, d_id, "Translation", t_n, r_n, rec_n, new_t_due))
     elif new_phase == "Review" and new_r and (new_r != old_r or phase_switched):
@@ -326,8 +412,11 @@ def transition_task_and_notify(
         admin_force_unlock(d_id)
 
     if send_emails and emails_to_send:
-        send_bulk_system_emails(emails_to_send)
-        return len(emails_to_send), new_s
+        if email_outbox is not None:
+            email_outbox.extend(emails_to_send)
+            return len(emails_to_send), new_s
+        sent_cnt, _ = send_bulk_system_emails(emails_to_send)
+        return sent_cnt, new_s
 
     return 0, new_s
 
@@ -356,6 +445,7 @@ def fetch_volunteers():
                     }
         return volunteers
     except Exception:
+        _reset_thread_google_services()
         return {}
 
 @st.cache_data(ttl=3600)
@@ -382,6 +472,7 @@ def fetch_glossary_pairs():
         pairs.sort(key=lambda x: len(x[0]), reverse=True)
         return pairs
     except Exception:
+        _reset_thread_google_services()
         return []
 
 def _fetch_assignments_live():
@@ -414,6 +505,7 @@ def _fetch_assignments_live():
                 })
         return assignments
     except Exception:
+        _reset_thread_google_services()
         return []
 
 @st.cache_data(ttl=30)
@@ -572,7 +664,7 @@ def _fetch_sessions_map_live():
                     "total_count": total_cnt,
                 }
     except Exception:
-        pass
+        _reset_thread_google_services()
     return sessions
 
 @st.cache_data(ttl=15)
@@ -673,6 +765,7 @@ def manage_document_lock(file_id: str, user_email: str, expected_mode: str = "")
                 return {"status": "clear", "row_index": index + 1}
         return {"status": "clear", "row_index": max(len(res_after.get("values", [])), 2)}
     except Exception:
+        _reset_thread_google_services()
         return {"status": "clear", "row_index": 2}
 
 def acquire_document_lock(file_id: str, user_email: str, row_index: int):
@@ -688,7 +781,7 @@ def acquire_document_lock(file_id: str, user_email: str, row_index: int):
         ).execute()
         fetch_sessions_map.clear()
     except Exception:
-        pass
+        _reset_thread_google_services()
 
 def release_lock_keep_draft(file_id: str, row_index: int):
     """Unlocks a session while preserving the saved JSON draft in columns D:Z."""
@@ -704,31 +797,44 @@ def release_lock_keep_draft(file_id: str, row_index: int):
         ).execute()
         fetch_sessions_map.clear()
     except Exception:
-        pass
+        _reset_thread_google_services()
 
 def save_draft_to_sheet(file_id, user_email, row_index, processed_data, mode="", keep_unlocked=False):
     if not row_index:
-        return
-    _, _, sheets_svc = get_google_services()
+        return False
+    payload = {"mode": mode, "segments": processed_data} if mode else processed_data
+    json_data = json.dumps(payload, ensure_ascii=False)
+    chunk_size = 45000
+    chunks = [json_data[i : i + chunk_size] for i in range(0, len(json_data), chunk_size)]
+    lock_owner = "" if keep_unlocked else user_email
+    lock_ts = "" if keep_unlocked else str(time.time())
+    row_data = [file_id, lock_owner, lock_ts] + chunks
+    if len(row_data) < 26:
+        row_data.extend([""] * (26 - len(row_data)))
+
+    last_err = None
+    for attempt in range(2):
+        try:
+            _, _, sheets_svc = get_google_services()
+            sheets_svc.spreadsheets().values().update(
+                spreadsheetId=GLOSSARY_SPREADSHEET_ID,
+                range=f"'Sessions'!A{row_index}:Z{row_index}",
+                valueInputOption="USER_ENTERED",
+                body={"values": [row_data[:26]]},
+            ).execute()
+            fetch_sessions_map.clear()
+            return True
+        except Exception as e:
+            last_err = e
+            _reset_thread_google_services()
+            if attempt == 0:
+                time.sleep(0.3)
+
     try:
-        payload = {"mode": mode, "segments": processed_data} if mode else processed_data
-        json_data = json.dumps(payload, ensure_ascii=False)
-        chunk_size = 45000
-        chunks = [json_data[i : i + chunk_size] for i in range(0, len(json_data), chunk_size)]
-        lock_owner = "" if keep_unlocked else user_email
-        lock_ts = "" if keep_unlocked else str(time.time())
-        row_data = [file_id, lock_owner, lock_ts] + chunks
-        if len(row_data) < 26:
-            row_data.extend([""] * (26 - len(row_data)))
-        sheets_svc.spreadsheets().values().update(
-            spreadsheetId=GLOSSARY_SPREADSHEET_ID,
-            range=f"'Sessions'!A{row_index}:Z{row_index}",
-            valueInputOption="USER_ENTERED",
-            body={"values": [row_data[:26]]},
-        ).execute()
-        fetch_sessions_map.clear()
+        st.toast(f"⚠️ تعذّر حفظ المسودة مؤقتاً: {last_err}", icon="⚠️")
     except Exception:
         pass
+    return False
 
 def release_document_lock(row_index):
     if not row_index:
@@ -743,7 +849,7 @@ def release_document_lock(row_index):
         ).execute()
         fetch_sessions_map.clear()
     except Exception:
-        pass
+        _reset_thread_google_services()
 
 def admin_force_unlock(doc_id):
     _, _, sheets_svc = get_google_services()
@@ -764,7 +870,7 @@ def admin_force_unlock(doc_id):
                 fetch_sessions_map.clear()
                 break
     except Exception:
-        pass
+        _reset_thread_google_services()
 
 def clear_all_sessions():
     _, _, sheets_svc = get_google_services()
@@ -831,7 +937,9 @@ def _parse_docs_elements(elements):
 
 def extract_text_from_drive(file_id: str, is_retry=False, store_parent=True):
     try:
-        docs_svc, drive_svc, _ = _build_fresh_google_services() if is_retry else get_google_services()
+        if is_retry:
+            _reset_thread_google_services()
+        docs_svc, drive_svc, _ = get_google_services()
         file_meta = drive_svc.files().get(fileId=file_id, fields="mimeType, parents").execute()
         if store_parent:
             st.session_state["active_task_parent_folder"] = file_meta.get("parents", [""])[0]
@@ -843,7 +951,8 @@ def extract_text_from_drive(file_id: str, is_retry=False, store_parent=True):
             return _parse_docs_elements(_get_main_body_content(document))
         return None
     except Exception as e:
-        if ("Broken pipe" in str(e) or "Errno 32" in str(e)) and not is_retry:
+        _reset_thread_google_services()
+        if not is_retry:
             return extract_text_from_drive(file_id, is_retry=True, store_parent=store_parent)
         return None
 
@@ -914,15 +1023,61 @@ def push_to_drive_clean(file_id: str, finalized_paragraphs):
         return False, str(e)
 
 # ==========================================
-# 8. AUDIO UPLOAD & GAS DEPLOYMENT PROXY
+# 8. LOCAL FFMPEG MP3 CONVERSION, UPLOAD & GAS PROXY
 # ==========================================
+def _set_audio_error(msg: str):
+    try:
+        st.session_state["last_audio_error"] = msg
+    except Exception:
+        pass
+
+def _convert_bytes_to_mp3(audio_bytes: bytes, source_ext: str) -> bytes:
+    """Converts WAV/M4A/non-MP3 audio bytes into mono 128kbps MP3 locally using ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("أداة ffmpeg غير مثبتة على الخادم (تأكد من وجود ملف packages.txt يحتوي على ffmpeg).")
+
+    in_path, out_path = "", ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=f".{source_ext}", delete=False) as f_in:
+            f_in.write(audio_bytes)
+            in_path = f_in.name
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f_out:
+            out_path = f_out.name
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i", in_path,
+            "-vn",
+            "-ar", "44100",
+            "-ac", "1",
+            "-b:a", "128k",
+            "-f", "mp3",
+            out_path,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            err_tail = (proc.stderr or "")[-250:].strip()
+            raise RuntimeError(f"فشل تحويل الصوت عبر ffmpeg: {err_tail or 'ملف مخرجات فارغ'}")
+
+        with open(out_path, "rb") as f_res:
+            return f_res.read()
+    finally:
+        for p in (in_path, out_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+
 def upload_audio_to_drive(uploaded_file, doc_name, parent_folder_id):
+    _set_audio_error("")
     try:
         gas_url = st.secrets.get("GAS_WEBAPP_URL")
         gas_token = st.secrets.get("GAS_ACCESS_TOKEN")
-        cc_api_key = st.secrets.get("CLOUDCONVERT_API_KEY")
-
         if not gas_url or not gas_token:
+            _set_audio_error("إعدادات GAS_WEBAPP_URL أو GAS_ACCESS_TOKEN ناقصة في Secrets.")
             return None
 
         file_name_clean = re.sub(r'[\\/*?:<>]', "", doc_name).strip()
@@ -931,46 +1086,40 @@ def upload_audio_to_drive(uploaded_file, doc_name, parent_folder_id):
             if hasattr(uploaded_file, "name") and "." in uploaded_file.name
             else "wav"
         )
-        file_bytes = uploaded_file.getvalue()
-        mime_type = "audio/wav" if file_ext == "wav" else "audio/mpeg"
+        raw_bytes = uploaded_file.getvalue()
+        if not raw_bytes:
+            _set_audio_error("الملف الصوتي فارغ.")
+            return None
 
-        if cc_api_key and file_ext != "mp3":
-            headers = {"Authorization": f"Bearer {cc_api_key}"}
-            job_payload = {
-                "tasks": {
-                    "import-task": {"operation": "import/upload"},
-                    "convert-task": {"operation": "convert", "input": "import-task", "output_format": "mp3"},
-                    "export-task": {"operation": "export/url", "input": "convert-task"},
-                }
-            }
-            res = requests.post("https://api.cloudconvert.com/v2/jobs", json=job_payload, headers=headers, timeout=30).json()
-            job_data = res.get("data", {})
+        if file_ext != "mp3":
+            mp3_bytes = _convert_bytes_to_mp3(raw_bytes, file_ext)
+            del raw_bytes
+            gc.collect()
+        else:
+            mp3_bytes = raw_bytes
 
-            import_task = next((t for t in job_data.get("tasks", []) if t["name"] == "import-task"), None)
-            if import_task and "result" in import_task:
-                upload_url = import_task["result"]["form"]["url"]
-                upload_params = import_task["result"]["form"]["parameters"]
-                requests.post(upload_url, data=upload_params, files={"file": (f"audio.{file_ext}", file_bytes)}, timeout=60)
-                wait_res = requests.get(f"https://sync.api.cloudconvert.com/v2/jobs/{job_data['id']}", headers=headers, timeout=90).json()
-                export_task = next((t for t in wait_res.get("data", {}).get("tasks", []) if t["name"] == "export-task"), None)
-                if export_task and "result" in export_task and export_task["result"].get("files"):
-                    mp3_url = export_task["result"]["files"][0]["url"]
-                    file_bytes = requests.get(mp3_url, timeout=60).content
-                    file_ext = "mp3"
-                    mime_type = "audio/mpeg"
+        b64_payload = base64.b64encode(mp3_bytes).decode("utf-8")
+        del mp3_bytes
+        gc.collect()
 
         payload = {
             "action": "upload_audio",
             "parent_folder_id": parent_folder_id,
-            "file_name": f"{file_name_clean}.{file_ext}",
-            "mime_type": mime_type,
-            "file_base64": base64.b64encode(file_bytes).decode("utf-8"),
+            "file_name": f"{file_name_clean}.mp3",
+            "mime_type": "audio/mpeg",
+            "file_base64": b64_payload,
             "token": gas_token,
         }
-        response = requests.post(gas_url, json=payload, timeout=60).json()
-        return response.get("webViewLink") if response.get("status") == "success" else None
+        del b64_payload
+
+        response = requests.post(gas_url, json=payload, timeout=90).json()
+        if response.get("status") == "success" and response.get("webViewLink"):
+            return response.get("webViewLink")
+
+        _set_audio_error(response.get("message", "فشل رفع ملف MP3 عبر Google Apps Script."))
+        return None
     except Exception as e:
-        print(f"Audio upload error: {e}")
+        _set_audio_error(str(e))
         return None
 
 def proxy_deploy_to_gas(doc_id, doc_name, aud_link, sub_id):
