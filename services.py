@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 import gc
+import html as html_lib
 import queue
 import re
 import smtplib
@@ -93,7 +94,7 @@ def apply_custom_css():
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
 
-        html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
+        html, body, [class*="css"] { font-family: 'Cairo', 'Inter', sans-serif; }
 
         textarea {
             font-family: 'Cairo', 'Inter', sans-serif !important;
@@ -106,16 +107,110 @@ def apply_custom_css():
             background-color: #10B981 !important;
             border-color: #10B981 !important;
             color: white !important;
-            font-size: 16px !important;
-            font-weight: 600 !important;
+            font-size: 15px !important;
+            font-weight: 700 !important;
             border-radius: 8px !important;
-            padding: 0.5rem 1rem !important;
+            padding: 0.45rem 1rem !important;
             transition: all 0.2s ease-in-out !important;
         }
         button[kind="primary"]:hover {
             background-color: #059669 !important;
             border-color: #059669 !important;
-            transform: translateY(-2px);
+            transform: translateY(-1px);
+        }
+
+        /* --- RTL ASSIGNMENT MATRIX STYLING --- */
+        .mx-header-bar {
+            direction: rtl;
+            text-align: right;
+            padding: 10px 14px;
+            border-radius: 8px;
+            margin-bottom: 4px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .mx-title-link {
+            font-family: 'Cairo', sans-serif;
+            font-size: 17px;
+            font-weight: 800;
+            color: #F8FAFC !important;
+            text-decoration: none !important;
+        }
+        .mx-title-link:hover { text-decoration: underline !important; color: #34D399 !important; }
+        .mx-pill {
+            display: inline-block;
+            font-family: 'Cairo', sans-serif;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 9px;
+            border-radius: 999px;
+            margin-right: 6px;
+        }
+        .mx-row-label {
+            direction: rtl;
+            text-align: center;
+            font-family: 'Cairo', sans-serif;
+            font-size: 13px;
+            font-weight: 700;
+            color: #CBD5E1;
+            background: rgba(148, 163, 184, 0.12);
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            border-radius: 8px;
+            padding: 9px 6px;
+            margin-top: 2px;
+        }
+        .mx-article-num {
+            direction: rtl;
+            text-align: center;
+            font-family: 'Cairo', sans-serif;
+            font-size: 14px;
+            font-weight: 800;
+            color: #FFFFFF;
+            border-radius: 8px;
+            padding: 10px 6px;
+        }
+        .mx-role-head {
+            direction: rtl;
+            text-align: center;
+            font-family: 'Cairo', sans-serif;
+            font-size: 14px;
+            font-weight: 700;
+            padding: 5px 8px;
+            border-radius: 6px;
+            margin-bottom: 6px;
+        }
+        .mx-role-trans {
+            color: #FBBF24;
+            background: rgba(245, 158, 11, 0.13);
+            border-top: 3px solid #F59E0B;
+        }
+        .mx-role-rev {
+            color: #38BDF8;
+            background: rgba(56, 189, 248, 0.13);
+            border-top: 3px solid #38BDF8;
+        }
+        .mx-role-rec {
+            color: #C4B5FD;
+            background: rgba(167, 139, 250, 0.13);
+            border-top: 3px solid #A78BFA;
+        }
+        .mx-role-active {
+            box-shadow: 0 0 0 1.5px currentColor inset;
+        }
+        .mx-workload-bar {
+            direction: rtl;
+            text-align: right;
+            font-family: 'Cairo', sans-serif;
+            font-size: 13px;
+            line-height: 1.9;
+            background: rgba(30, 41, 59, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 10px;
+            padding: 10px 14px;
+            margin-bottom: 12px;
         }
 
         .reading-mode {
@@ -142,93 +237,6 @@ def apply_custom_css():
             border: 1px solid #e2e8f0;
             box-shadow: 0 4px 6px rgba(0,0,0,0.05);
             margin-bottom: 20px;
-        }
-
-        /* --- RTL ASSIGNMENT MATRIX STYLING --- */
-        .mx-title-banner {
-            font-family: 'Cairo', sans-serif;
-            direction: rtl;
-            text-align: right;
-            background: linear-gradient(90deg, rgba(16, 185, 129, 0.12) 0%, rgba(15, 23, 42, 0.0) 100%);
-            border-right: 5px solid var(--phase-color, #10B981);
-            padding: 9px 14px;
-            border-radius: 8px;
-            margin-bottom: 6px;
-        }
-        .mx-title-banner a {
-            font-family: 'Cairo', 'Inter', sans-serif;
-            font-size: 17px;
-            font-weight: 700;
-            text-decoration: none;
-            color: inherit;
-        }
-        .mx-title-banner a:hover {
-            text-decoration: underline;
-            color: #10B981;
-        }
-        .mx-spine-label {
-            font-family: 'Cairo', sans-serif;
-            direction: rtl;
-            text-align: center;
-            font-size: 13.5px;
-            font-weight: 700;
-            padding: 9px 6px;
-            border-radius: 8px;
-            background-color: rgba(148, 163, 184, 0.14);
-            border: 1px solid rgba(148, 163, 184, 0.28);
-            margin-top: 2px;
-        }
-        .mx-spine-num {
-            font-family: 'Cairo', sans-serif;
-            direction: rtl;
-            text-align: center;
-            font-size: 15px;
-            font-weight: 800;
-            padding: 9px 6px;
-            border-radius: 8px;
-            background-color: rgba(16, 185, 129, 0.16);
-            border: 1px solid rgba(16, 185, 129, 0.40);
-            color: #10B981;
-        }
-        .mx-role-hdr {
-            font-family: 'Cairo', sans-serif;
-            direction: rtl;
-            text-align: center;
-            font-size: 13.5px;
-            font-weight: 700;
-            padding: 4px 8px;
-            border-radius: 6px;
-            margin-bottom: 5px;
-        }
-        .mx-role-trans {
-            background-color: rgba(245, 158, 11, 0.14);
-            border-top: 3px solid #F59E0B;
-            color: #FBBF24;
-        }
-        .mx-role-rev {
-            background-color: rgba(56, 189, 248, 0.14);
-            border-top: 3px solid #38BDF8;
-            color: #7DD3FC;
-        }
-        .mx-role-rec {
-            background-color: rgba(167, 139, 250, 0.14);
-            border-top: 3px solid #A78BFA;
-            color: #C4B5FD;
-        }
-        .mx-role-active {
-            box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
-        }
-        .mx-workload-strip {
-            font-family: 'Cairo', sans-serif;
-            direction: rtl;
-            text-align: right;
-            font-size: 13.5px;
-            padding: 10px 14px;
-            border-radius: 8px;
-            background-color: rgba(56, 189, 248, 0.08);
-            border: 1px solid rgba(56, 189, 248, 0.25);
-            margin-bottom: 10px;
-            line-height: 1.8;
         }
     </style>
     """,
@@ -317,7 +325,6 @@ for k, default_val in [
     ("last_ai_error", ""),
     ("auto_dispatch_open", False),
     ("admin_ai_notice", None),
-    ("broadcast_last_preset", None),
 ]:
     if k not in st.session_state:
         st.session_state[k] = default_val
@@ -332,7 +339,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         st.session_state.clear()
         st.rerun()
 
-    tab_pipe, tab_team, tab_sys, tab_ailab = st.tabs([
+    tab_pipe, tab_team, tab_sys, tab_ai = st.tabs([
         "🚀 The Pipeline",
         "👥 Team Operations",
         "⚙️ System Tools",
@@ -357,59 +364,19 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         v_info = vols.get(email_key, {})
         return v_info.get("name", email_key.split("@")[0])
 
-    def get_status_badge(st_str):
-        badges = {
-            STATUS_TRANS_ASSIGNED: "🟠", STATUS_TRANS_STARTED: "🟡", STATUS_TRANS_COMPLETED: "📑",
-            STATUS_REV_ASSIGNED: "🔵", STATUS_REV_STARTED: "🟣", STATUS_REV_COMPLETED: "📑",
-            STATUS_REC_PENDING: "⚠️", STATUS_REC_ASSIGNED: "🎧", STATUS_REC_STARTED: "🎙️",
-            STATUS_REC_COMPLETED: "🟢", STATUS_SUBMITTED: "✅",
-        }
-        return f"{badges.get(st_str, '⚪')} {st_str}"
-
-    def get_phase_accent_color(st_str):
-        phase = get_phase_from_status(st_str)
+    def get_phase_accent(status_str):
+        phase = get_phase_from_status(status_str)
+        if status_str == STATUS_REC_COMPLETED:
+            return "#10B981", "rgba(16, 185, 129, 0.14)"
+        if status_str == STATUS_REC_PENDING:
+            return "#EF4444", "rgba(239, 68, 68, 0.14)"
         if phase == "Translation":
-            return "#F59E0B"
+            return "#F59E0B", "rgba(245, 158, 11, 0.12)"
         if phase == "Review":
-            return "#38BDF8"
+            return "#38BDF8", "rgba(56, 189, 248, 0.12)"
         if phase == "Recording":
-            return "#A78BFA"
-        if st_str in [STATUS_REC_COMPLETED, STATUS_SUBMITTED]:
-            return "#10B981"
-        return "#94A3B8"
-
-    def build_progress_line(t):
-        st_str = t.get("status", "")
-        phase = get_phase_from_status(st_str)
-
-        t_name = format_vol_name(t.get("translator")) if t.get("translator") else "AI Bypass"
-        t_due = f" • {t.get('t_due')}" if t.get("t_due") else ""
-        t_seg = f"**🟠 ترجمة ({t_name}{t_due})**" if phase == "Translation" else f"✅ ترجمة ({t_name})"
-
-        r_name = format_vol_name(t.get("reviewer"))
-        r_due = f" • {t.get('r_due')}" if t.get("r_due") else ""
-        if phase == "Review":
-            r_seg = f"**🔵 تدقيق ({r_name}{r_due})**"
-        elif phase == "Translation":
-            r_seg = f"⚪ تدقيق ({r_name})"
-        else:
-            r_seg = f"✅ تدقيق ({r_name})"
-
-        if t.get("recorder") == "SKIP_AUDIO":
-            rec_seg = "🚫 معفى من التسجيل"
-        else:
-            rec_name = format_vol_name(t.get("recorder"))
-            rec_due = f" • {t.get('rec_due')}" if t.get("rec_due") else ""
-            if st_str == STATUS_REC_PENDING:
-                rec_seg = "**⚠️ تسجيل (بانتظار تعيين مسجل)**"
-            elif phase == "Recording":
-                rec_seg = f"**🎙️ تسجيل ({rec_name}{rec_due})**"
-            elif st_str in [STATUS_REC_COMPLETED, STATUS_SUBMITTED]:
-                rec_seg = f"✅ تسجيل ({rec_name})"
-            else:
-                rec_seg = f"⚪ تسجيل ({rec_name})"
-
-        return f"{t_seg} &nbsp;➔&nbsp; {r_seg} &nbsp;➔&nbsp; {rec_seg}"
+            return "#A78BFA", "rgba(167, 139, 250, 0.13)"
+        return "#64748B", "rgba(100, 116, 139, 0.12)"
 
     # ---------------------------------------------------------
     # TAB 1: THE PIPELINE
@@ -425,6 +392,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             else:
                 st.error(n_msg)
 
+        # --- AUTO-DISPATCH NEW EDITION (PRESERVED 100%) ---
         with st.expander("➕ Expand to Auto-Dispatch New Edition", expanded=st.session_state.get("auto_dispatch_open", False)):
             t_active = [e for e, d in vols.items() if "translator" in d.get("role") and d.get("status", "").lower() == "active"]
             r_active = [e for e, d in vols.items() if "reviewer" in d.get("role") and d.get("status", "").lower() == "active"]
@@ -483,9 +451,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             valid_docs = [d for d in new_docs if d["name"] not in docs_to_trash]
 
                             if valid_docs:
-                                # ---------------------------------------------------------
-                                # 2. PRE-TRANSLATION GATE
-                                # ---------------------------------------------------------
                                 st.divider()
                                 active_keys = get_api_key_list()
                                 st.write("### ⚡ 2. الترجمة السريعة المسبقة (قبل التوزيع)")
@@ -768,9 +733,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                     st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من '{d_name}'. {err_txt}")
                                                 st.rerun()
 
-                                # ---------------------------------------------------------
-                                # 3. DISTRIBUTION SETUP (PRESERVED WORD-COUNT & TIMELINE ENGINE)
-                                # ---------------------------------------------------------
                                 st.divider()
                                 st.write(f"### 📊 3. Distribution Setup — الجاهز للتوزيع: {len(ready_to_dispatch_docs)} / {len(valid_docs)}")
 
@@ -973,9 +935,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     except Exception as e:
                                         st.error(f"Transfer failed: {e}")
 
-        # --- ACTIVE TASK MATRIX & PIPELINE ---
+        # --- ACTIVE TASK MATRIX (RTL VISUAL CARD-GRID) ---
         ch1, ch2 = st.columns([4, 1])
-        ch1.subheader("📊 مصفوفة إسناد ومتابعة المقالات النشطة")
+        ch1.subheader("📊 مصفوفة متابعة وإسناد المقالات النشطة")
         curr_time = time.time()
         time_since_refresh = curr_time - st.session_state["admin_last_refresh"]
         if ch2.button("🔄 تحديث البيانات", type="primary", use_container_width=True):
@@ -1011,6 +973,26 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             m4.metric("🔵 تدقيق", sum(1 for t in active_tasks if get_phase_from_status(t.get("status")) == "Review"))
             m5.metric("🟢 جاهز للتسليم", len(ready_tasks))
 
+            # Live workload distribution summary bar
+            c_trans_load = Counter(format_vol_name(t.get("translator")) for t in active_tasks if t.get("translator"))
+            c_rev_load = Counter(format_vol_name(t.get("reviewer")) for t in active_tasks if t.get("reviewer"))
+            c_rec_load = Counter(
+                format_vol_name(t.get("recorder"))
+                for t in active_tasks
+                if t.get("recorder") and t.get("recorder") != "SKIP_AUDIO"
+            )
+            t_load_str = " • ".join(f"{html_lib.escape(k)} ({v})" for k, v in c_trans_load.most_common()) or "لا يوجد"
+            r_load_str = " • ".join(f"{html_lib.escape(k)} ({v})" for k, v in c_rev_load.most_common()) or "لا يوجد"
+            rec_load_str = " • ".join(f"{html_lib.escape(k)} ({v})" for k, v in c_rec_load.most_common()) or "لا يوجد"
+            st.markdown(
+                f"<div class='mx-workload-bar'>"
+                f"<strong style='color:#FBBF24;'>🟠 المترجمون:</strong> {t_load_str}<br>"
+                f"<strong style='color:#38BDF8;'>🔵 المدققون:</strong> {r_load_str}<br>"
+                f"<strong style='color:#C4B5FD;'>🎙️ المسجلون:</strong> {rec_load_str}"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
             cf1, cf2 = st.columns([3, 1.5])
             quick_filter = cf1.radio(
                 "عرض حسب الأولوية:",
@@ -1025,29 +1007,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             )
             srch = cf2.text_input("🔍 بحث:", "", label_visibility="collapsed", placeholder="🔍 بحث باسم المقالة أو المتطوع...").strip().lower()
 
-            # Live workload counters across active tasks
-            t_load = Counter(t.get("translator") for t in active_tasks if t.get("translator"))
-            r_load = Counter(t.get("reviewer") for t in active_tasks if t.get("reviewer"))
-            rec_load = Counter(
-                t.get("recorder") for t in active_tasks
-                if t.get("recorder") and t.get("recorder") != "SKIP_AUDIO"
-            )
-            t_load_str = " • ".join(f"{format_vol_name(k)} ({v})" for k, v in t_load.most_common()) or "لا يوجد"
-            r_load_str = " • ".join(f"{format_vol_name(k)} ({v})" for k, v in r_load.most_common()) or "لا يوجد"
-            rec_load_str = " • ".join(f"{format_vol_name(k)} ({v})" for k, v in rec_load.most_common()) or "لا يوجد"
-            st.markdown(
-                f"<div class='mx-workload-strip'>"
-                f"📊 <b>توزيع الأحمال الحالي:</b> &nbsp; "
-                f"🟠 <b>المترجمون:</b> {t_load_str} &nbsp;|&nbsp; "
-                f"🔵 <b>المدققون:</b> {r_load_str} &nbsp;|&nbsp; "
-                f"🎙️ <b>المسجلون:</b> {rec_load_str}"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
-
-            t_opts = [""] + [e for e, d in vols.items() if "translator" in d.get("role") and d.get("status", "").lower() == "active"]
-            r_opts = [""] + [e for e, d in vols.items() if "reviewer" in d.get("role") and d.get("status", "").lower() == "active"]
-            rec_opts = ["", "SKIP_AUDIO"] + [e for e, d in vols.items() if "recorder" in d.get("role") and d.get("status", "").lower() == "active"]
+            base_t_opts = [""] + [e for e, d in vols.items() if "translator" in d.get("role") and d.get("status", "").lower() == "active"]
+            base_r_opts = [""] + [e for e, d in vols.items() if "reviewer" in d.get("role") and d.get("status", "").lower() == "active"]
+            base_rec_opts = [""] + [e for e, d in vols.items() if "recorder" in d.get("role") and d.get("status", "").lower() == "active"] + ["SKIP_AUDIO"]
 
             filtered_tasks = []
             for t_idx, t in enumerate(active_tasks):
@@ -1063,296 +1025,303 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                     continue
 
                 if srch:
-                    blob = (
-                        f"{t.get('doc_name', '')} {format_vol_name(t.get('translator'))} "
-                        f"{format_vol_name(t.get('reviewer'))} {format_vol_name(t.get('recorder'))} "
-                        f"{t.get('translator')} {t.get('reviewer')} {t.get('recorder')}"
-                    ).lower()
+                    blob = f"{t.get('doc_name', '')} {format_vol_name(t.get('translator'))} {format_vol_name(t.get('reviewer'))} {format_vol_name(t.get('recorder'))} {t.get('translator')} {t.get('reviewer')} {t.get('recorder')}".lower()
                     if srch not in blob:
                         continue
-                filtered_tasks.append((t_idx, t, overdue))
+                filtered_tasks.append((t_idx, t))
 
             if not filtered_tasks:
                 st.info("لا توجد مقالات مطابقة لهذا الفلتر.")
             else:
-                with st.form("pipeline_matrix_form"):
-                    top_b1, top_b2 = st.columns([3, 1.5])
-                    save_top = top_b1.form_submit_button("💾 حفظ جميع التعديلات المعدّلة في المصفوفة", type="primary", use_container_width=True)
-                    send_emails_toggle = top_b2.checkbox("📧 إرسال إيميلات التعيين/الإلغاء تلقائياً", value=True)
+                with st.form("pipeline_matrix_form", border=False):
+                    top_save_col, top_mail_col = st.columns([2.2, 2.8])
+                    save_top = top_save_col.form_submit_button("💾 حفظ جميع التعديلات في المصفوفة", type="primary", use_container_width=True)
+                    send_auto_emails = top_mail_col.checkbox(
+                        "📧 إرسال إيميلات التعيين/الإلغاء تلقائياً لأصحاب المرحلة النشطة عند التغيير",
+                        value=True,
+                        key="matrix_send_emails",
+                    )
 
-                    matrix_records = []
-                    special_ops_tasks = []
-
-                    for disp_num, (t_idx, t, overdue) in enumerate(filtered_tasks, start=1):
+                    form_entries = []
+                    for disp_num, (t_idx, t) in enumerate(filtered_tasks, start=1):
                         d_id = t.get("doc_id")
                         row_num = t.get("row_index", t_idx)
                         uid = f"{d_id}_{row_num}_{t_idx}"
-                        cur_status = t.get("status")
+                        cur_status = t.get("status", "")
                         cur_phase = get_phase_from_status(cur_status)
-                        accent_hex = get_phase_accent_color(cur_status)
+                        overdue = is_task_overdue(t)
+                        accent_color, bg_tint = get_phase_accent(cur_status)
 
                         sess_info = sessions_map.get(d_id)
-                        badges_html = f" &nbsp;<code>{get_status_badge(cur_status)}</code>"
-                        if overdue:
-                            badges_html += " &nbsp;<code>🔴 متأخر</code>"
-                        if doc_id_counts.get(d_id, 0) > 1:
-                            badges_html += f" &nbsp;<code>⚠️ صف مكرر #{row_num}</code>"
-
-                        if cur_phase == "Translation" and sess_info and sess_info.get("mode") in ["Translator Mode", ""]:
+                        pills_html = ""
+                        if cur_phase == "Translation" and sess_info and sess_info.get("mode") in ["Translator Mode", ""] and sess_info["draft_status"] == "ready":
+                            pills_html += "<span class='mx-pill' style='background:rgba(16,185,129,0.2);color:#6EE7B7;'>⚡ مسودة ترجمة جاهزة</span>"
+                        elif cur_phase == "Review" and sess_info and sess_info.get("mode") == "Reviewer Mode":
                             if sess_info["draft_status"] == "ready":
-                                badges_html += " &nbsp;<code>⚡ مسودة ترجمة جاهزة</code>"
-                        elif cur_phase == "Review":
-                            if sess_info and sess_info.get("mode") == "Reviewer Mode":
-                                if sess_info["draft_status"] == "ready":
-                                    badges_html += " &nbsp;<code>⚡ مسودة تدقيق جاهزة</code>"
-                                elif sess_info["draft_status"] == "partial":
-                                    badges_html += f" &nbsp;<code>⚠️ تدقيق ناقص ({sess_info['done_count']}/{sess_info['total_count']})</code>"
-                                    special_ops_tasks.append((disp_num, t, uid, "retry_rev", sess_info))
-                                else:
-                                    special_ops_tasks.append((disp_num, t, uid, "prep_rev", sess_info))
-                            else:
-                                special_ops_tasks.append((disp_num, t, uid, "prep_rev", sess_info))
-
-                        if sess_info and sess_info.get("locked_by"):
-                            special_ops_tasks.append((disp_num, t, uid, "unlock", sess_info))
+                                pills_html += "<span class='mx-pill' style='background:rgba(56,189,248,0.2);color:#7DD3FC;'>⚡ مسودة تدقيق جاهزة</span>"
+                            elif sess_info["draft_status"] == "partial":
+                                pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.2);color:#FCD34D;'>⚠️ تدقيق ناقص ({sess_info['done_count']}/{sess_info['total_count']})</span>"
+                        if overdue:
+                            pills_html += "<span class='mx-pill' style='background:rgba(239,68,68,0.24);color:#FCA5A5;'>🔴 متأخر</span>"
+                        if doc_id_counts.get(d_id, 0) > 1:
+                            pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
                         with st.container(border=True):
-                            # ROW 1: Article Title Banner (spans 2 right columns) + Stage Selector (left) + Article # (far right spine)
-                            top_left, top_span, top_spine = st.columns([1.15, 2.30, 0.44])
-                            with top_spine:
-                                st.markdown(f"<div class='mx-spine-num'>المقالة #{disp_num}</div>", unsafe_allow_html=True)
-                            with top_span:
-                                st.markdown(
-                                    f"<div class='mx-title-banner' style='--phase-color: {accent_hex};'>"
-                                    f"📄 <a href='https://docs.google.com/document/d/{d_id}/edit' target='_blank'>{t.get('doc_name')}</a>"
-                                    f"{badges_html}"
-                                    f"</div>",
-                                    unsafe_allow_html=True,
-                                )
-                            with top_left:
-                                stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
-                                sel_s = st.selectbox(
-                                    "المرحلة",
-                                    stage_options,
-                                    index=stage_options.index(cur_status),
-                                    format_func=lambda s: f"{s} (حالية)" if (s == cur_status and s not in ADMIN_STAGES) else s,
-                                    key=f"mx_s_{uid}",
-                                    label_visibility="collapsed",
-                                )
+                            # ROW 1 (RTL): Stage (left) | Article Title + Pills (middle) | Article # Label (right)
+                            h_stage, h_title, h_lbl = st.columns([2.6, 5.2, 1.0])
+                            stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
+                            new_s = h_stage.selectbox(
+                                "المرحلة الإدارية",
+                                stage_options,
+                                index=stage_options.index(cur_status),
+                                format_func=lambda s: f"{s} (حالية)" if (s == cur_status and s not in ADMIN_STAGES) else s,
+                                key=f"mx_s_{uid}",
+                                label_visibility="collapsed",
+                            )
+                            safe_doc_name = html_lib.escape(t.get("doc_name", "Untitled"))
+                            h_title.markdown(
+                                f"<div class='mx-header-bar' style='background:{bg_tint};border-right:5px solid {accent_color};'>"
+                                f"<a class='mx-title-link' href='https://docs.google.com/document/d/{d_id}/edit' target='_blank'>📄 {safe_doc_name}</a>"
+                                f"<div>{pills_html}</div>"
+                                f"</div>",
+                                unsafe_allow_html=True,
+                            )
+                            h_lbl.markdown(
+                                f"<div class='mx-article-num' style='background:{accent_color};'>المقالة {disp_num}</div>",
+                                unsafe_allow_html=True,
+                            )
 
-                            # ROW 2: الخدم (Crew Role Headers + Dropdowns: Recorder [Left] | Reviewer [Mid] | Translator [Right] | Spine [Far Right])
-                            c_rec, c_rev, c_trans, c_spine_crew = st.columns([1.15, 1.15, 1.15, 0.44])
-                            with c_spine_crew:
-                                st.markdown("<div style='height: 31px;'></div><div class='mx-spine-label'>👥 الخدم</div>", unsafe_allow_html=True)
+                            # ROW 2 (RTL): Recorder (left) | Reviewer (middle) | Translator (right) | "الخدم" label (far right)
+                            c_rec, c_rev, c_tr, c_lbl_vol = st.columns([2.6, 2.6, 2.6, 1.0])
 
-                            with c_trans:
-                                active_cls = " mx-role-active" if cur_phase == "Translation" else ""
-                                st.markdown(f"<div class='mx-role-hdr mx-role-trans{active_cls}'>🟠 المترجم</div>", unsafe_allow_html=True)
-                                cur_t = t.get("translator") if t.get("translator") in t_opts else ""
-                                sel_t = st.selectbox(
-                                    "المترجم",
-                                    t_opts,
-                                    index=t_opts.index(cur_t),
-                                    format_func=lambda x: format_vol_name(x) if x else "AI Bypass / غير معين",
-                                    key=f"mx_t_{uid}",
-                                    label_visibility="collapsed",
-                                )
+                            cur_t = t.get("translator", "")
+                            row_t_opts = base_t_opts if cur_t in base_t_opts else base_t_opts + [cur_t]
+                            cur_r = t.get("reviewer", "")
+                            row_r_opts = base_r_opts if cur_r in base_r_opts else base_r_opts + [cur_r]
+                            cur_rec = t.get("recorder", "")
+                            row_rec_opts = base_rec_opts if cur_rec in base_rec_opts else base_rec_opts + [cur_rec]
 
-                            with c_rev:
-                                active_cls = " mx-role-active" if cur_phase == "Review" else ""
-                                st.markdown(f"<div class='mx-role-hdr mx-role-rev{active_cls}'>🔵 المدقق</div>", unsafe_allow_html=True)
-                                cur_r = t.get("reviewer") if t.get("reviewer") in r_opts else ""
-                                sel_r = st.selectbox(
-                                    "المدقق",
-                                    r_opts,
-                                    index=r_opts.index(cur_r),
-                                    format_func=lambda x: format_vol_name(x) if x else "غير معين",
-                                    key=f"mx_r_{uid}",
-                                    label_visibility="collapsed",
-                                )
+                            tr_cls = "mx-role-head mx-role-trans" + (" mx-role-active" if cur_phase == "Translation" else "")
+                            rev_cls = "mx-role-head mx-role-rev" + (" mx-role-active" if cur_phase == "Review" else "")
+                            rec_cls = "mx-role-head mx-role-rec" + (" mx-role-active" if cur_phase == "Recording" else "")
 
                             with c_rec:
-                                active_cls = " mx-role-active" if cur_phase == "Recording" else ""
-                                st.markdown(f"<div class='mx-role-hdr mx-role-rec{active_cls}'>🎙️ المسجل</div>", unsafe_allow_html=True)
-                                cur_rec = t.get("recorder") if t.get("recorder") in rec_opts else ""
-                                sel_rec = st.selectbox(
+                                st.markdown(f"<div class='{rec_cls}'>🎙️ المسجل</div>", unsafe_allow_html=True)
+                                new_rec = st.selectbox(
                                     "المسجل",
-                                    rec_opts,
-                                    index=rec_opts.index(cur_rec),
-                                    format_func=format_vol_name,
+                                    row_rec_opts,
+                                    index=row_rec_opts.index(cur_rec),
+                                    format_func=lambda x: format_vol_name(x),
                                     key=f"mx_rec_{uid}",
                                     label_visibility="collapsed",
                                 )
+                            with c_rev:
+                                st.markdown(f"<div class='{rev_cls}'>🔵 المدقق</div>", unsafe_allow_html=True)
+                                new_r = st.selectbox(
+                                    "المدقق",
+                                    row_r_opts,
+                                    index=row_r_opts.index(cur_r),
+                                    format_func=lambda x: format_vol_name(x),
+                                    key=f"mx_r_{uid}",
+                                    label_visibility="collapsed",
+                                )
+                            with c_tr:
+                                st.markdown(f"<div class='{tr_cls}'>🟠 المترجم</div>", unsafe_allow_html=True)
+                                new_t = st.selectbox(
+                                    "المترجم",
+                                    row_t_opts,
+                                    index=row_t_opts.index(cur_t),
+                                    format_func=lambda x: format_vol_name(x) if x else "🤖 AI Bypass / غير معين",
+                                    key=f"mx_t_{uid}",
+                                    label_visibility="collapsed",
+                                )
+                            with c_lbl_vol:
+                                st.markdown("<div style='height:34px;'></div><div class='mx-row-label'>الخدم</div>", unsafe_allow_html=True)
 
-                            # ROW 3: تاريخ التسليم (Aligned Calendar Date Pickers directly beneath each role)
-                            d_rec, d_rev, d_trans, c_spine_date = st.columns([1.15, 1.15, 1.15, 0.44])
-                            with c_spine_date:
-                                st.markdown("<div class='mx-spine-label'>📅 تاريخ التسليم</div>", unsafe_allow_html=True)
-
+                            # ROW 3 (RTL): Recording Date (left) | Review Date (middle) | Translation Date (right) | "تاريخ التسليم" label (far right)
+                            d_rec, d_rev, d_tr, d_lbl_date = st.columns([2.6, 2.6, 2.6, 1.0])
                             orig_t_date = parse_sheet_date(t.get("t_due", ""))
                             orig_r_date = parse_sheet_date(t.get("r_due", ""))
                             orig_rec_date = parse_sheet_date(t.get("rec_due", ""))
 
-                            with d_trans:
-                                sel_t_date = st.date_input("موعد الترجمة", value=orig_t_date, key=f"mx_tdue_{uid}", label_visibility="collapsed")
-                            with d_rev:
-                                sel_r_date = st.date_input("موعد التدقيق", value=orig_r_date, key=f"mx_rdue_{uid}", label_visibility="collapsed")
-                            with d_rec:
-                                sel_rec_date = st.date_input("موعد التسجيل", value=orig_rec_date, key=f"mx_recdue_{uid}", label_visibility="collapsed")
+                            new_rec_date = d_rec.date_input(
+                                "موعد التسجيل",
+                                value=orig_rec_date,
+                                key=f"mx_recdue_{uid}",
+                                label_visibility="collapsed",
+                            )
+                            new_r_date = d_rev.date_input(
+                                "موعد التدقيق",
+                                value=orig_r_date,
+                                key=f"mx_rdue_{uid}",
+                                label_visibility="collapsed",
+                            )
+                            new_t_date = d_tr.date_input(
+                                "موعد الترجمة",
+                                value=orig_t_date,
+                                key=f"mx_tdue_{uid}",
+                                label_visibility="collapsed",
+                            )
+                            d_lbl_date.markdown("<div class='mx-row-label'>تاريخ التسليم</div>", unsafe_allow_html=True)
 
-                            matrix_records.append({
+                            form_entries.append({
                                 "task": t,
-                                "cur_t": cur_t,
-                                "cur_r": cur_r,
-                                "cur_rec": cur_rec,
-                                "cur_s": cur_status,
+                                "new_s": new_s,
+                                "new_t": new_t,
+                                "new_r": new_r,
+                                "new_rec": new_rec,
                                 "orig_t_date": orig_t_date,
                                 "orig_r_date": orig_r_date,
                                 "orig_rec_date": orig_rec_date,
-                                "sel_t": sel_t,
-                                "sel_r": sel_r,
-                                "sel_rec": sel_rec,
-                                "sel_s": sel_s,
-                                "sel_t_date": sel_t_date,
-                                "sel_r_date": sel_r_date,
-                                "sel_rec_date": sel_rec_date,
+                                "new_t_date": new_t_date,
+                                "new_r_date": new_r_date,
+                                "new_rec_date": new_rec_date,
                             })
 
-                    save_bottom = st.form_submit_button("💾 حفظ جميع التعديلات المعدّلة في المصفوفة", type="primary", use_container_width=True)
+                    save_bottom = st.form_submit_button("💾 حفظ جميع التعديلات في المصفوفة", type="primary", use_container_width=True)
 
                     if save_top or save_bottom:
                         updated_rows = 0
                         total_emails_sent = 0
-                        with st.spinner("جاري حفظ الصفوف المعدّلة فقط..."):
-                            for rec in matrix_records:
-                                t_obj = rec["task"]
-                                skip_aud = (rec["sel_rec"] == "SKIP_AUDIO")
-
-                                new_t_due = (
-                                    t_obj.get("t_due", "")
-                                    if rec["sel_t_date"] == rec["orig_t_date"]
-                                    else (rec["sel_t_date"].strftime("%b %d") if rec["sel_t_date"] else "")
-                                )
-                                new_r_due = (
-                                    t_obj.get("r_due", "")
-                                    if rec["sel_r_date"] == rec["orig_r_date"]
-                                    else (rec["sel_r_date"].strftime("%b %d") if rec["sel_r_date"] else "")
-                                )
-                                if skip_aud:
-                                    new_rec_due = ""
-                                else:
-                                    new_rec_due = (
-                                        t_obj.get("rec_due", "")
-                                        if rec["sel_rec_date"] == rec["orig_rec_date"]
-                                        else (rec["sel_rec_date"].strftime("%b %d") if rec["sel_rec_date"] else "")
-                                    )
-
+                        with st.spinner("جاري حفظ التعديلات المعدّلة فقط..."):
+                            for entry in form_entries:
+                                t_orig = entry["task"]
+                                skip_audio = (entry["new_rec"] == "SKIP_AUDIO")
                                 changed = (
-                                    rec["sel_s"] != rec["cur_s"]
-                                    or rec["sel_t"] != rec["cur_t"]
-                                    or rec["sel_r"] != rec["cur_r"]
-                                    or rec["sel_rec"] != rec["cur_rec"]
-                                    or new_t_due != t_obj.get("t_due", "")
-                                    or new_r_due != t_obj.get("r_due", "")
-                                    or new_rec_due != t_obj.get("rec_due", "")
+                                    entry["new_s"] != t_orig.get("status", "")
+                                    or entry["new_t"] != t_orig.get("translator", "")
+                                    or entry["new_r"] != t_orig.get("reviewer", "")
+                                    or entry["new_rec"] != t_orig.get("recorder", "")
+                                    or entry["new_t_date"] != entry["orig_t_date"]
+                                    or entry["new_r_date"] != entry["orig_r_date"]
+                                    or (not skip_audio and entry["new_rec_date"] != entry["orig_rec_date"])
+                                    or (skip_audio and bool(t_orig.get("rec_due", "")))
+                                )
+                                if not changed:
+                                    continue
+
+                                final_t_due = (
+                                    entry["new_t_date"].strftime("%b %d")
+                                    if entry["new_t_date"] != entry["orig_t_date"] and entry["new_t_date"]
+                                    else ("" if entry["new_t_date"] is None else t_orig.get("t_due", ""))
+                                )
+                                final_r_due = (
+                                    entry["new_r_date"].strftime("%b %d")
+                                    if entry["new_r_date"] != entry["orig_r_date"] and entry["new_r_date"]
+                                    else ("" if entry["new_r_date"] is None else t_orig.get("r_due", ""))
+                                )
+                                final_rec_due = (
+                                    ""
+                                    if skip_audio or entry["new_rec_date"] is None
+                                    else (
+                                        entry["new_rec_date"].strftime("%b %d")
+                                        if entry["new_rec_date"] != entry["orig_rec_date"]
+                                        else t_orig.get("rec_due", "")
+                                    )
                                 )
 
-                                if changed:
-                                    sent_cnt, _ = transition_task_and_notify(
-                                        task=t_obj,
-                                        new_t=rec["sel_t"],
-                                        new_r=rec["sel_r"],
-                                        new_rec=rec["sel_rec"],
-                                        new_s=rec["sel_s"],
-                                        new_t_due=new_t_due,
-                                        new_r_due=new_r_due,
-                                        new_rec_due=new_rec_due,
-                                        skip_audio=skip_aud,
-                                        vols=vols,
-                                        send_emails=send_emails_toggle,
-                                    )
-                                    updated_rows += 1
-                                    total_emails_sent += sent_cnt
+                                sent_cnt, _ = transition_task_and_notify(
+                                    task=t_orig,
+                                    new_t=entry["new_t"],
+                                    new_r=entry["new_r"],
+                                    new_rec=entry["new_rec"],
+                                    new_s=entry["new_s"],
+                                    new_t_due=final_t_due,
+                                    new_r_due=final_r_due,
+                                    new_rec_due=final_rec_due,
+                                    skip_audio=skip_audio,
+                                    vols=vols,
+                                    send_emails=send_auto_emails,
+                                )
+                                updated_rows += 1
+                                total_emails_sent += sent_cnt
 
                         if updated_rows == 0:
-                            st.info("ℹ️ لم يتم رصد أي تعديل جديد لحفظه.")
+                            st.session_state["admin_ai_notice"] = ("warning", "ℹ️ لم يتم رصد أي تعديل جديد للحفظ.")
                         else:
-                            email_note = f" وإرسال {total_emails_sent} إيميل" if total_emails_sent else ""
-                            st.session_state["admin_ai_notice"] = (
-                                "success",
-                                f"✅ تم تحديث {updated_rows} مقالة في Google Sheets{email_note} بنجاح!",
-                            )
-                            st.rerun()
+                            mail_note = f" وإرسال {total_emails_sent} إيميل" if total_emails_sent else ""
+                            st.session_state["admin_ai_notice"] = ("success", f"✅ تم تحديث {updated_rows} مقالة بنجاح{mail_note}!")
+                        st.rerun()
 
-                # Special Operations Bar (Pre-warm Review / Force Unlock) kept clean outside the grid
-                if special_ops_tasks:
-                    with st.expander(f"🛠️ إجراءات فنية للمقالات ({len(special_ops_tasks)} إجراء متاح — تجهيز التدقيق أو فك القفل)", expanded=False):
-                        for disp_num, t_obj, uid, op_kind, s_info in special_ops_tasks:
-                            d_id = t_obj.get("doc_id")
-                            op_c1, op_c2 = st.columns([4, 1.4])
-                            if op_kind in ["prep_rev", "retry_rev"]:
-                                lbl = "🔄 إكمال التدقيق" if op_kind == "retry_rev" else "⚡ تجهيز التدقيق"
-                                op_c1.markdown(f"**#{disp_num} — {t_obj.get('doc_name')}** &nbsp; `مرحلة التدقيق`")
-                                if op_c2.button(lbl, key=f"spec_rev_{uid}", use_container_width=True):
-                                    row_idx, locked_by = ensure_session_row_for_admin(d_id)
-                                    if locked_by:
-                                        st.session_state["admin_ai_notice"] = ("warning", f"⚠️ المقالة مفتوحة حالياً لدى {locked_by}.")
-                                        st.rerun()
+                # --- SECONDARY QUICK ACTIONS (PRE-WARM REVIEW & UNLOCK) ---
+                review_action_tasks = []
+                for t_idx, t in filtered_tasks:
+                    d_id = t.get("doc_id")
+                    if get_phase_from_status(t.get("status", "")) == "Review":
+                        s_info = sessions_map.get(d_id)
+                        if not (s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "ready"):
+                            is_part = bool(s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "partial")
+                            review_action_tasks.append((t_idx, t, s_info, is_part))
 
-                                    prog = st.progress(0)
-                                    live_msg = st.empty()
-                                    t0 = time.time()
-                                    errs = []
-
-                                    if op_kind == "retry_rev" and s_info:
-                                        rev_results = retry_incomplete_segments(
-                                            s_info["segments"], "Reviewer Mode", glossary_pairs_admin,
-                                            on_step_done=lambda cur, tot, m: (
-                                                prog.progress(cur / max(tot, 1)),
-                                                live_msg.info(f"🔄 إكمال تدقيق {cur}/{tot} ({m})..."),
-                                            ),
-                                            error_sink=errs,
-                                        )
-                                    else:
-                                        paras = extract_text_from_drive(d_id, store_parent=False)
-                                        if not paras:
-                                            st.session_state["admin_ai_notice"] = ("error", f"❌ تعذّر قراءة '{t_obj.get('doc_name')}' من Drive.")
-                                            st.rerun()
-                                        existing_trans = s_info["segments"] if (s_info and s_info.get("mode") == "Translator Mode") else None
-                                        rev_results = run_reviewer_ai_pipeline(
-                                            paras, glossary_pairs_admin,
-                                            existing_trans_segments=existing_trans,
-                                            on_batch_done=lambda cur, tot, m: (
-                                                prog.progress(cur / max(tot, 1)),
-                                                live_msg.info(f"⚡ دفعة التدقيق {cur}/{tot} ({m or 'جارٍ...'})..."),
-                                            ),
-                                            error_sink=errs,
-                                        )
-
-                                    still_locked, who_locked = is_session_actively_locked(d_id)
-                                    if still_locked:
-                                        st.session_state["admin_ai_notice"] = ("warning", f"⚠️ فتح المتطوع ({who_locked}) المقالة أثناء التجهيز، تم التراجع حفاظاً على عمله.")
-                                        st.rerun()
-
-                                    elapsed = int(time.time() - t0)
-                                    st_tag, d_cnt, t_cnt = summarize_segments(rev_results)
-                                    if d_cnt > 0:
-                                        save_draft_to_sheet(d_id, "", row_idx, rev_results, mode="Reviewer Mode", keep_unlocked=True)
-                                    if st_tag == "ready":
-                                        st.session_state["admin_ai_notice"] = ("success", f"✅ مسودة التدقيق جاهزة لـ '{t_obj.get('doc_name')}' ({t_cnt} فقرة في {elapsed}ث)!")
-                                    else:
-                                        err_txt = errs[-1] if errs else ""
-                                        st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من التدقيق. {err_txt}")
+                with st.expander(f"🛠️ إجراءات متقدمة (تجهيز التدقيق بالذكاء الاصطناعي / فك أقفال الجلسات)", expanded=bool(review_action_tasks)):
+                    if review_action_tasks:
+                        st.markdown("**⚡ مقالات في مرحلة التدقيق تحتاج تجهيزاً مسبقاً:**")
+                        for t_idx, t, s_info, is_part in review_action_tasks:
+                            d_id = t.get("doc_id")
+                            uid = f"{d_id}_{t.get('row_index', t_idx)}_{t_idx}"
+                            rc1, rc2 = st.columns([4, 1.4])
+                            rc1.markdown(f"📄 **{t.get('doc_name')}** — المدقق: `{format_vol_name(t.get('reviewer'))}`")
+                            lbl = "🔄 إكمال التدقيق" if is_part else "⚡ تجهيز التدقيق"
+                            if rc2.button(lbl, key=f"prewarm_rev_{uid}", use_container_width=True):
+                                row_idx, locked_by = ensure_session_row_for_admin(d_id)
+                                if locked_by:
+                                    st.session_state["admin_ai_notice"] = ("warning", f"⚠️ المقالة مفتوحة حالياً لدى {locked_by}.")
                                     st.rerun()
-                            elif op_kind == "unlock":
-                                op_c1.markdown(f"**#{disp_num} — {t_obj.get('doc_name')}** &nbsp; `🔒 مقفلة لدى {s_info.get('locked_by')}`")
-                                if op_c2.button("🔓 فك القفل", key=f"spec_unl_{uid}", use_container_width=True):
-                                    admin_force_unlock(d_id)
-                                    st.session_state["admin_ai_notice"] = ("success", f"✅ تم فك قفل '{t_obj.get('doc_name')}' مع الحفاظ على المسودة.")
+                                prog = st.progress(0)
+                                live_msg = st.empty()
+                                t0 = time.time()
+                                errs = []
+                                if is_part and s_info:
+                                    rev_results = retry_incomplete_segments(
+                                        s_info["segments"], "Reviewer Mode", glossary_pairs_admin,
+                                        on_step_done=lambda cur, tot, m: (
+                                            prog.progress(cur / max(tot, 1)),
+                                            live_msg.info(f"🔄 إكمال تدقيق {cur}/{tot} ({m})..."),
+                                        ),
+                                        error_sink=errs,
+                                    )
+                                else:
+                                    paras = extract_text_from_drive(d_id, store_parent=False)
+                                    if not paras:
+                                        st.session_state["admin_ai_notice"] = ("error", f"❌ تعذّر قراءة '{t.get('doc_name')}' من Drive.")
+                                        st.rerun()
+                                    existing_trans = s_info["segments"] if (s_info and s_info.get("mode") == "Translator Mode") else None
+                                    rev_results = run_reviewer_ai_pipeline(
+                                        paras, glossary_pairs_admin,
+                                        existing_trans_segments=existing_trans,
+                                        on_batch_done=lambda cur, tot, m: (
+                                            prog.progress(cur / max(tot, 1)),
+                                            live_msg.info(f"⚡ دفعة التدقيق {cur}/{tot} ({m or 'جارٍ...'})..."),
+                                        ),
+                                        error_sink=errs,
+                                    )
+                                still_locked, who_locked = is_session_actively_locked(d_id)
+                                if still_locked:
+                                    st.session_state["admin_ai_notice"] = ("warning", f"⚠️ فتح المتطوع ({who_locked}) المقالة أثناء التجهيز، تم التراجع حفاظاً على عمله.")
                                     st.rerun()
+                                elapsed = int(time.time() - t0)
+                                st_tag, d_cnt, t_cnt = summarize_segments(rev_results)
+                                if d_cnt > 0:
+                                    save_draft_to_sheet(d_id, "", row_idx, rev_results, mode="Reviewer Mode", keep_unlocked=True)
+                                if st_tag == "ready":
+                                    st.session_state["admin_ai_notice"] = ("success", f"✅ مسودة التدقيق جاهزة لـ '{t.get('doc_name')}' ({t_cnt} فقرة في {elapsed}ث)!")
+                                else:
+                                    err_txt = errs[-1] if errs else ""
+                                    st.session_state["admin_ai_notice"] = ("warning", f"⚠️ اكتمل {d_cnt}/{t_cnt} فقرة من التدقيق. {err_txt}")
+                                st.rerun()
+                        st.divider()
+
+                    st.markdown("**🔓 فك قفل جلسة مقالة معينة (مع الحفاظ على المسودة):**")
+                    u1, u2 = st.columns([4, 1.4])
+                    unlock_options = {f"{t.get('doc_name')} (Row {t.get('row_index')})": t.get("doc_id") for _, t in filtered_tasks}
+                    sel_unlock_lbl = u1.selectbox("اختر المقالة لفك قفلها:", list(unlock_options.keys()), key="quick_unlock_sel", label_visibility="collapsed")
+                    if u2.button("🔓 فك القفل الآن", key="quick_unlock_btn", use_container_width=True):
+                        admin_force_unlock(unlock_options[sel_unlock_lbl])
+                        st.session_state["admin_ai_notice"] = ("success", f"🔓 تم فك قفل الجلسة لـ '{sel_unlock_lbl}' مع الحفاظ على المسودة.")
+                        st.rerun()
 
     # ---------------------------------------------------------
-    # TAB 2: TEAM OPERATIONS (TARGETED BROADCAST BY ROLE & PERSON)
+    # TAB 2: TEAM OPERATIONS (UPGRADED TARGETED BROADCAST)
     # ---------------------------------------------------------
     with tab_team:
         st.subheader("Manage Volunteer Access")
@@ -1379,95 +1348,101 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             st.error(f"Error fetching volunteers: {e}")
 
         st.divider()
-        st.subheader("📣 نظام المراسلة الجماعية والمخصّصة (Team Broadcast)")
+        st.subheader("📣 Team Broadcast System (المراسلة المخصّصة)")
+        active_vols_map = {e: d for e, d in vols.items() if d.get("status", "").lower() == "active"}
+        all_active_emails = sorted(active_vols_map.keys(), key=lambda e: active_vols_map[e].get("name", e).lower())
 
-        active_vols_dict = {e: d for e, d in vols.items() if d.get("status", "").lower() == "active"}
-        all_active_emails = list(active_vols_dict.keys())
-
-        # Determine currently active task owners
-        live_for_bcast = fetch_assignments()
-        busy_emails = set()
-        for t_item in live_for_bcast:
-            if t_item.get("status") != STATUS_SUBMITTED:
-                for role_col in ("translator", "reviewer", "recorder"):
-                    em = t_item.get(role_col, "")
-                    if em in active_vols_dict:
-                        busy_emails.add(em)
-
-        preset_options = [
-            "👥 جميع الأعضاء النشطين",
-            "🟠 المترجمون فقط",
-            "🔵 المدققون فقط",
-            "🎙️ المسجلون الصوتيون فقط",
-            "📌 أصحاب المهام النشطة حالياً فقط",
-            "👤 اختيار مخصص (تحديد يدوي)",
-        ]
-        selected_preset = st.radio(
-            "1️⃣ اختر الفئة المستهدفة:",
-            preset_options,
-            horizontal=True,
-            key="broadcast_preset_radio",
-        )
-
-        def _compute_preset_emails(preset_label):
-            if preset_label.startswith("👥"):
-                return all_active_emails
-            if preset_label.startswith("🟠"):
-                return [e for e, d in active_vols_dict.items() if "translator" in d.get("role", "")]
-            if preset_label.startswith("🔵"):
-                return [e for e, d in active_vols_dict.items() if "reviewer" in d.get("role", "")]
-            if preset_label.startswith("🎙️"):
-                return [e for e, d in active_vols_dict.items() if "recorder" in d.get("role", "")]
-            if preset_label.startswith("📌"):
-                return [e for e in all_active_emails if e in busy_emails]
-            return []
-
-        if st.session_state.get("broadcast_last_preset") != selected_preset:
-            st.session_state["broadcast_last_preset"] = selected_preset
-            st.session_state["broadcast_selected_members"] = _compute_preset_emails(selected_preset)
-
-        def _format_member_chip(email_key):
-            info = active_vols_dict.get(email_key, vols.get(email_key, {}))
-            r_tag = info.get("role", "")
-            return f"{info.get('name', email_key)} [{r_tag}] — {email_key}"
-
-        selected_recipients = st.multiselect(
-            "2️⃣ تخصيص المستلمين (يمكنك إضافة أو استبعاد أي شخص بالاسم):",
-            options=all_active_emails,
-            format_func=_format_member_chip,
-            key="broadcast_selected_members",
-        )
-
-        if selected_recipients:
-            names_preview = " ، ".join(
-                active_vols_dict.get(e, {}).get("name", e) for e in selected_recipients
+        with st.container(border=True):
+            audience_mode = st.radio(
+                "1. اختر فئة المستلمين:",
+                [
+                    "👥 جميع الأعضاء النشطين",
+                    "🎯 حسب الدور (مترجمون / مدققون / مسجلون)",
+                    "📌 أصحاب المهام النشطة حالياً فقط",
+                    "👤 اختيار أشخاص محددين يدوياً",
+                ],
+                horizontal=True,
+                key="broadcast_audience_mode",
             )
-            st.info(f"📨 **سيتم الإرسال (BCC) إلى {len(selected_recipients)} عضو:** {names_preview}")
-        else:
-            st.warning("⚠️ لم يتم تحديد أي مستلم بعد.")
 
-        broadcast_subject = st.text_input("Subject", key="broadcast_subj")
-        broadcast_message = st.text_area("Message Body", height=150, key="broadcast_body")
-        if st.button("🚀 Send Broadcast", type="primary"):
-            if not broadcast_subject or not broadcast_message:
-                st.warning("يرجى كتابة عنوان الرسالة ونصّها أولاً.")
-            elif not selected_recipients:
-                st.warning("يرجى اختيار مستلم واحد على الأقل.")
+            default_recipients = []
+            mode_sig = audience_mode
+
+            if audience_mode.startswith("👥"):
+                default_recipients = list(all_active_emails)
+            elif audience_mode.startswith("🎯"):
+                role_choices = st.multiselect(
+                    "اختر الأدوار المطلوب مراسلتها:",
+                    ["🟠 المترجمون", "🔵 المدققون", "🎙️ المسجلون الصوتيون"],
+                    default=["🟠 المترجمون"],
+                    key="broadcast_role_filter",
+                )
+                role_keywords = []
+                if "🟠 المترجمون" in role_choices:
+                    role_keywords.append("translator")
+                if "🔵 المدققون" in role_choices:
+                    role_keywords.append("reviewer")
+                if "🎙️ المسجلون الصوتيون" in role_choices:
+                    role_keywords.append("recorder")
+                default_recipients = [
+                    e for e in all_active_emails
+                    if any(rk in active_vols_map[e].get("role", "") for rk in role_keywords)
+                ]
+                mode_sig = f"roles_{'_'.join(sorted(role_keywords))}"
+            elif audience_mode.startswith("📌"):
+                active_pipe = [t for t in fetch_assignments() if t.get("status") not in [STATUS_SUBMITTED, STATUS_REC_COMPLETED]]
+                busy_emails = set()
+                for t in active_pipe:
+                    ph = get_phase_from_status(t.get("status", ""))
+                    if ph == "Translation" and t.get("translator"):
+                        busy_emails.add(t.get("translator"))
+                    elif ph == "Review" and t.get("reviewer"):
+                        busy_emails.add(t.get("reviewer"))
+                    elif ph == "Recording" and t.get("recorder") and t.get("recorder") != "SKIP_AUDIO":
+                        busy_emails.add(t.get("recorder"))
+                default_recipients = [e for e in all_active_emails if e in busy_emails]
+                mode_sig = f"busy_{len(default_recipients)}"
             else:
-                with st.spinner("Dispatching emails..."):
-                    try:
-                        msg = EmailMessage()
-                        msg.set_content(f"12-Step Translation Project Update:\n\n{broadcast_message}")
-                        msg["Subject"] = f"[Coordinator Hub] {broadcast_subject}"
-                        msg["From"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
-                        msg["To"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
-                        msg["Bcc"] = ", ".join(selected_recipients)
-                        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-                            server.login(st.secrets["SMTP_EMAIL"], st.secrets["SMTP_PASSWORD"])
-                            server.send_message(msg)
-                        st.success(f"✅ تم إرسال الرسالة بنجاح إلى {len(selected_recipients)} عضو!")
-                    except Exception as e:
-                        st.error(f"Failed to send email: {e}")
+                default_recipients = []
+                mode_sig = "manual"
+
+            selected_recipients = st.multiselect(
+                "2. قائمة المستلمين النهائية (يمكنك إضافة أو استبعاد أي شخص بالاسم):",
+                options=all_active_emails,
+                default=default_recipients,
+                format_func=format_vol_label,
+                key=f"broadcast_recipients_{mode_sig}",
+            )
+
+            if selected_recipients:
+                names_preview = " ، ".join(format_vol_name(e) for e in selected_recipients)
+                st.info(f"📬 سيتم الإرسال (BCC) إلى **{len(selected_recipients)}** عضو: {names_preview}")
+            else:
+                st.warning("⚠️ لم يتم اختيار أي مستلم بعد.")
+
+            broadcast_subject = st.text_input("Subject", key="broadcast_subj")
+            broadcast_message = st.text_area("Message Body", height=150, key="broadcast_body")
+
+            if st.button("🚀 Send Broadcast", type="primary"):
+                if not selected_recipients:
+                    st.error("❌ يرجى اختيار مستلم واحد على الأقل.")
+                elif not broadcast_subject.strip() or not broadcast_message.strip():
+                    st.error("❌ يرجى إدخال عنوان الرسالة ونصّها.")
+                else:
+                    with st.spinner(f"Dispatching email to {len(selected_recipients)} volunteers..."):
+                        try:
+                            msg = EmailMessage()
+                            msg.set_content(f"12-Step Translation Project Update:\n\n{broadcast_message}")
+                            msg["Subject"] = f"[Coordinator Hub] {broadcast_subject}"
+                            msg["From"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
+                            msg["To"] = st.secrets.get("SMTP_EMAIL", "admin@localhost")
+                            msg["Bcc"] = ", ".join(selected_recipients)
+                            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=25) as server:
+                                server.login(st.secrets["SMTP_EMAIL"], st.secrets["SMTP_PASSWORD"])
+                                server.send_message(msg)
+                            st.success(f"✅ تم إرسال الرسالة بنجاح إلى {len(selected_recipients)} عضو!")
+                        except Exception as e:
+                            st.error(f"Failed to send email: {e}")
 
         st.divider()
         with st.expander("🚨 Automated Overdue Nudges"):
@@ -1498,7 +1473,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                     st.success(f"Sent {reminders_sent} overdue reminders!")
 
     # ---------------------------------------------------------
-    # TAB 3: SYSTEM TOOLS (CLEAN OPERATIONS ONLY)
+    # TAB 3: SYSTEM TOOLS (CLEAN, FOCUSED ON OPERATIONS)
     # ---------------------------------------------------------
     with tab_sys:
         st.subheader("🤖 Automated Edition Prep-Bot")
@@ -1569,14 +1544,14 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                 st.error(f"Failed to reset sessions: {e}")
 
     # ---------------------------------------------------------
-    # TAB 4: DEDICATED AI LAB
+    # TAB 4: DEDICATED AI DIAGNOSTICS LAB
     # ---------------------------------------------------------
-    with tab_ailab:
+    with tab_ai:
         st.subheader("🧪 مختبر فحص الذكاء الاصطناعي والنماذج الحية")
-        st.caption("بيئة اختبار معزولة لفحص مفاتيح Gemini والنماذج النصية الحية والمسرد المجهري دون لمس Google Drive أو جداول الشيت.")
+        st.caption("بيئة اختبار معزولة تماماً لفحص المفاتيح والنماذج والمسرد المجهري دون لمس Google Drive أو Google Sheets.")
         with st.container(border=True):
             c_diag1, c_diag2 = st.columns([1.2, 2])
-            if c_diag1.button("🔍 فحص المفاتيح والنماذج الحية", use_container_width=True):
+            if c_diag1.button("🔍 فحص المفاتيح والنماذج الحية", use_container_width=True, key="ai_lab_check_models"):
                 keys = get_api_key_list()
                 models = get_filtered_live_models(force_refresh=True)
                 st.info(f"🔑 عدد المفاتيح المفعّلة: **{len(keys)}** | النماذج النصية الحية المصفّاة بالترتيب:\n`{', '.join(models)}`")
@@ -1585,8 +1560,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                 "نص إنجليزي تجريبي للاختبار السريع:",
                 value="Recovery begins when we surrender our self-will and ask our Higher Power for help.",
                 height=100,
+                key="ai_lab_sample_input",
             )
-            if st.button("⚡ اختبار ترجمة فوري (بدون لمس Drive)", type="primary"):
+            if st.button("⚡ اختبار ترجمة فوري (بدون لمس Drive)", type="primary", key="ai_lab_run_sample"):
                 with st.spinner("جاري اختبار محرك الترجمة..."):
                     res = test_ai_engine_sample(sample_en, glossary_pairs_admin)
                     if res.get("ok"):
