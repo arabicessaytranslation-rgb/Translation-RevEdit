@@ -418,7 +418,8 @@ def _term_in_text(en_term: str, text_lower: str) -> bool:
         pattern = rf"(?<!\w){_word_inflection_pattern(tokens[0])}(?!\w)"
     else:
         part_patterns = [_word_inflection_pattern(tok) for tok in tokens]
-        pattern = rf"(?<!\w){r'\s+'.join(part_patterns)}(?!\w)"
+        joined_parts = r"\s+".join(part_patterns)
+        pattern = rf"(?<!\w){joined_parts}(?!\w)"
     return bool(re.search(pattern, text_lower))
 
 def filter_glossary_pairs(text: str, glossary_pairs):
