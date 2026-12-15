@@ -28,6 +28,7 @@ from services import (
     ADMIN_STAGES,
     GLOSSARY_RANGE,
     GLOSSARY_SPREADSHEET_ID,
+    LOCK_TIMEOUT_SECONDS,
     STATUS_REC_ASSIGNED,
     STATUS_REC_COMPLETED,
     STATUS_REC_PENDING,
@@ -140,14 +141,25 @@ def apply_custom_css():
             text-decoration: none !important;
         }
         .mx-title-link:hover { text-decoration: underline !important; color: #34D399 !important; }
+        .mx-pills-wrap {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
         .mx-pill {
             display: inline-block;
             font-family: 'Cairo', sans-serif;
             font-size: 12px;
             font-weight: 700;
-            padding: 2px 9px;
+            padding: 3px 10px;
             border-radius: 999px;
-            margin-right: 6px;
+            white-space: nowrap;
+        }
+        .mx-pill-stage {
+            font-size: 13px;
+            font-weight: 800;
+            padding: 3px 12px;
         }
         .mx-row-label {
             direction: rtl;
@@ -178,27 +190,50 @@ def apply_custom_css():
             font-family: 'Cairo', sans-serif;
             font-size: 14px;
             font-weight: 700;
-            padding: 5px 8px;
-            border-radius: 6px;
+            padding: 6px 8px;
+            border-radius: 7px;
             margin-bottom: 6px;
+            transition: all 0.15s ease-in-out;
         }
-        .mx-role-trans {
-            color: #FBBF24;
-            background: rgba(245, 158, 11, 0.13);
-            border-top: 3px solid #F59E0B;
+        .mx-role-done {
+            color: #6EE7B7;
+            background: rgba(16, 185, 129, 0.09);
+            border-top: 2px solid rgba(16, 185, 129, 0.4);
+            opacity: 0.85;
         }
-        .mx-role-rev {
-            color: #38BDF8;
-            background: rgba(56, 189, 248, 0.13);
-            border-top: 3px solid #38BDF8;
+        .mx-role-upcoming {
+            color: #94A3B8;
+            background: rgba(148, 163, 184, 0.08);
+            border-top: 2px solid rgba(148, 163, 184, 0.25);
+            opacity: 0.72;
         }
-        .mx-role-rec {
-            color: #C4B5FD;
-            background: rgba(167, 139, 250, 0.13);
-            border-top: 3px solid #A78BFA;
+        .mx-role-active-trans {
+            color: #FDE68A;
+            background: rgba(245, 158, 11, 0.22);
+            border-top: 4px solid #F59E0B;
+            box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.5) inset;
+            font-weight: 800;
         }
-        .mx-role-active {
-            box-shadow: 0 0 0 1.5px currentColor inset;
+        .mx-role-active-rev {
+            color: #BAE6FD;
+            background: rgba(56, 189, 248, 0.22);
+            border-top: 4px solid #38BDF8;
+            box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5) inset;
+            font-weight: 800;
+        }
+        .mx-role-active-rec {
+            color: #DDD6FE;
+            background: rgba(167, 139, 250, 0.24);
+            border-top: 4px solid #A78BFA;
+            box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.5) inset;
+            font-weight: 800;
+        }
+        .mx-role-active-alert {
+            color: #FECACA;
+            background: rgba(239, 68, 68, 0.24);
+            border-top: 4px solid #EF4444;
+            box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.55) inset;
+            font-weight: 800;
         }
         .mx-workload-bar {
             direction: rtl;
@@ -355,6 +390,116 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
     sessions_map = fetch_sessions_map()
     glossary_pairs_admin = fetch_glossary_pairs()
     glossary_count_admin = len(glossary_pairs_admin)
+
+    STAGE_DROPDOWN_LABELS_AR = {
+        STATUS_TRANS_ASSIGNED: "🟠 إسناد للترجمة",
+        STATUS_TRANS_STARTED: "🟠 الترجمة (جاري العمل)",
+        STATUS_TRANS_COMPLETED: "🔵 اكتملت الترجمة (بانتظار التدقيق)",
+        STATUS_REV_ASSIGNED: "🔵 إسناد للتدقيق",
+        STATUS_REV_STARTED: "🔵 التدقيق (جاري العمل)",
+        STATUS_REV_COMPLETED: "🟣 اكتمل التدقيق",
+        STATUS_REC_PENDING: "🔴 بانتظار تعيين مسجّل",
+        STATUS_REC_ASSIGNED: "🟣 إسناد للتسجيل الصوتي",
+        STATUS_REC_STARTED: "🟣 التسجيل الصوتي (جاري العمل)",
+        STATUS_REC_COMPLETED: "🟢 جاهز للتسليم النهائي",
+        STATUS_SUBMITTED: "✅ تم التسليم للعميل",
+    }
+
+    def format_stage_dropdown(status_str, cur_status):
+        lbl = STAGE_DROPDOWN_LABELS_AR.get(status_str, status_str)
+        if status_str == cur_status and status_str not in ADMIN_STAGES:
+            return f"{lbl} • حالية"
+        return lbl
+
+    def build_stage_pill_html(status_str):
+        pill_map = {
+            STATUS_TRANS_ASSIGNED: ("🟠 الترجمة • لم يبدأ", "rgba(245,158,11,0.25)", "#FDE68A", "rgba(245,158,11,0.55)"),
+            STATUS_TRANS_STARTED: ("🟠 الترجمة • جاري العمل", "rgba(245,158,11,0.34)", "#FEF3C7", "#F59E0B"),
+            STATUS_TRANS_COMPLETED: ("🔵 التدقيق • لم يبدأ", "rgba(56,189,248,0.24)", "#BAE6FD", "rgba(56,189,248,0.55)"),
+            STATUS_REV_ASSIGNED: ("🔵 التدقيق • لم يبدأ", "rgba(56,189,248,0.24)", "#BAE6FD", "rgba(56,189,248,0.55)"),
+            STATUS_REV_STARTED: ("🔵 التدقيق • جاري العمل", "rgba(56,189,248,0.34)", "#E0F2FE", "#38BDF8"),
+            STATUS_REV_COMPLETED: ("🟣 بانتظار التسجيل", "rgba(167,139,250,0.24)", "#DDD6FE", "rgba(167,139,250,0.55)"),
+            STATUS_REC_PENDING: ("🔴 بانتظار تعيين مسجّل", "rgba(239,68,68,0.28)", "#FECACA", "#EF4444"),
+            STATUS_REC_ASSIGNED: ("🟣 التسجيل • لم يبدأ", "rgba(167,139,250,0.25)", "#DDD6FE", "rgba(167,139,250,0.55)"),
+            STATUS_REC_STARTED: ("🟣 التسجيل • جاري العمل", "rgba(167,139,250,0.35)", "#EDE9FE", "#A78BFA"),
+            STATUS_REC_COMPLETED: ("🟢 جاهز للتسليم النهائي", "rgba(16,185,129,0.28)", "#A7F3D0", "#10B981"),
+            STATUS_SUBMITTED: ("✅ تم التسليم", "rgba(16,185,129,0.2)", "#A7F3D0", "#10B981"),
+        }
+        text, bg, fg, bdr = pill_map.get(
+            status_str,
+            (html_lib.escape(status_str or "غير محدد"), "rgba(100,116,139,0.22)", "#E2E8F0", "rgba(148,163,184,0.4)"),
+        )
+        return (
+            f"<span class='mx-pill mx-pill-stage' "
+            f"style='background:{bg};color:{fg};border:1px solid {bdr};'>{text}</span>"
+        )
+
+    def build_countdown_pill_html(due_dt, today_dt):
+        if not due_dt:
+            return ""
+        diff = (due_dt - today_dt).days
+        if diff < 0:
+            late = abs(diff)
+            if late == 1:
+                txt = "🔴 متأخر بيوم واحد"
+            elif late == 2:
+                txt = "🔴 متأخر بيومين"
+            elif 3 <= late <= 10:
+                txt = f"🔴 متأخر {late} أيام"
+            else:
+                txt = f"🔴 متأخر {late} يوماً"
+            return (
+                f"<span class='mx-pill' "
+                f"style='background:rgba(239,68,68,0.26);color:#FCA5A5;border:1px solid rgba(239,68,68,0.5);'>{txt}</span>"
+            )
+        if diff == 0:
+            return (
+                "<span class='mx-pill' "
+                "style='background:rgba(245,158,11,0.25);color:#FCD34D;border:1px solid rgba(245,158,11,0.5);'>"
+                "⚠️ التسليم اليوم</span>"
+            )
+        if diff == 1:
+            return (
+                "<span class='mx-pill' "
+                "style='background:rgba(245,158,11,0.16);color:#FDE68A;border:1px solid rgba(245,158,11,0.35);'>"
+                "⏳ التسليم غداً</span>"
+            )
+        if diff == 2:
+            txt = "⏳ متبقي يومان"
+        elif 3 <= diff <= 10:
+            txt = f"⏳ متبقي {diff} أيام"
+        else:
+            txt = f"⏳ متبقي {diff} يوماً"
+        return (
+            f"<span class='mx-pill' "
+            f"style='background:rgba(16,185,129,0.16);color:#6EE7B7;border:1px solid rgba(16,185,129,0.32);'>{txt}</span>"
+        )
+
+    def get_role_header_meta(role_key, cur_status, cur_phase, cur_t, cur_rec):
+        """Returns (css_class, label_text) so ONLY the active column spotlights brightly."""
+        if role_key == "Translation":
+            if cur_phase == "Translation":
+                return "mx-role-head mx-role-active-trans", "🟠 المترجم ◄ الآن"
+            suffix = "(AI)" if not cur_t else "(تم)"
+            return "mx-role-head mx-role-done", f"✅ المترجم {suffix}"
+
+        if role_key == "Review":
+            if cur_phase == "Review":
+                return "mx-role-head mx-role-active-rev", "🔵 المدقق ◄ الآن"
+            if cur_phase == "Translation":
+                return "mx-role-head mx-role-upcoming", "⚪ المدقق (لاحقاً)"
+            return "mx-role-head mx-role-done", "✅ المدقق (تم)"
+
+        # Recording column
+        if cur_status == STATUS_REC_PENDING:
+            return "mx-role-head mx-role-active-alert", "🔴 المسجل ◄ مطلوب تعيين"
+        if cur_phase == "Recording":
+            return "mx-role-head mx-role-active-rec", "🟣 المسجل ◄ الآن"
+        if cur_status == STATUS_REC_COMPLETED:
+            suffix = "(معفى)" if cur_rec == "SKIP_AUDIO" else "(تم)"
+            return "mx-role-head mx-role-done", f"✅ المسجل {suffix}"
+        suffix = "(معفى)" if cur_rec == "SKIP_AUDIO" else "(لاحقاً)"
+        return "mx-role-head mx-role-upcoming", f"⚪ المسجل {suffix}"
 
     def format_vol_label(email_key):
         if not email_key or email_key.startswith("["):
@@ -1083,6 +1228,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             if not filtered_tasks:
                 st.info("لا توجد مقالات مطابقة لهذا الفلتر.")
             else:
+                today_dt = datetime.today().date()
+                now_ts = time.time()
+
                 with st.form("pipeline_matrix_form", border=False):
                     top_save_col, top_mail_col = st.columns([2.2, 2.8])
                     save_top = top_save_col.form_submit_button("💾 حفظ التعديلات الآن", type="primary", use_container_width=True)
@@ -1099,20 +1247,52 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                         uid = f"{d_id}_{row_num}_{t_idx}"
                         cur_status = t.get("status", "")
                         cur_phase = get_phase_from_status(cur_status)
-                        overdue = is_task_overdue(t)
+                        cur_t = t.get("translator", "")
+                        cur_r = t.get("reviewer", "")
+                        cur_rec = t.get("recorder", "")
                         accent_color, bg_tint = get_phase_accent(cur_status)
 
+                        orig_t_date = parse_sheet_date(t.get("t_due", ""))
+                        orig_r_date = parse_sheet_date(t.get("r_due", ""))
+                        orig_rec_date = parse_sheet_date(t.get("rec_due", ""))
+
+                        active_due_dt = None
+                        if cur_phase == "Translation":
+                            active_due_dt = orig_t_date
+                        elif cur_phase == "Review":
+                            active_due_dt = orig_r_date
+                        elif cur_phase == "Recording":
+                            active_due_dt = orig_rec_date
+
                         sess_info = sessions_map.get(d_id)
-                        pills_html = ""
+                        is_live_locked = bool(
+                            sess_info
+                            and sess_info.get("locked_by")
+                            and (now_ts - sess_info.get("ts", 0.0)) < LOCK_TIMEOUT_SECONDS
+                        )
+
+                        # Build unified header pills: (1) Stage Pill, (2) Live Lock, (3) Countdown, (4) AI Draft, (5) Duplicate
+                        pills_html = build_stage_pill_html(cur_status)
+
+                        if is_live_locked and cur_phase in ("Translation", "Review"):
+                            locker_name = html_lib.escape(format_vol_name(sess_info.get("locked_by", "")))
+                            pills_html += (
+                                f"<span class='mx-pill' "
+                                f"style='background:rgba(16,185,129,0.22);color:#A7F3D0;border:1px solid rgba(16,185,129,0.5);'>"
+                                f"✍️ مفتوح الآن ({locker_name})</span>"
+                            )
+
+                        if cur_status != STATUS_REC_COMPLETED:
+                            pills_html += build_countdown_pill_html(active_due_dt, today_dt)
+
                         if cur_phase == "Translation" and sess_info and sess_info.get("mode") in ["Translator Mode", ""] and sess_info["draft_status"] == "ready":
-                            pills_html += "<span class='mx-pill' style='background:rgba(16,185,129,0.2);color:#6EE7B7;'>⚡ مسودة ترجمة جاهزة</span>"
+                            pills_html += "<span class='mx-pill' style='background:rgba(16,185,129,0.16);color:#6EE7B7;'>⚡ مسودة ترجمة جاهزة</span>"
                         elif cur_phase == "Review" and sess_info and sess_info.get("mode") == "Reviewer Mode":
                             if sess_info["draft_status"] == "ready":
-                                pills_html += "<span class='mx-pill' style='background:rgba(56,189,248,0.2);color:#7DD3FC;'>⚡ مسودة تدقيق جاهزة</span>"
+                                pills_html += "<span class='mx-pill' style='background:rgba(56,189,248,0.18);color:#7DD3FC;'>⚡ مسودة تدقيق جاهزة</span>"
                             elif sess_info["draft_status"] == "partial":
                                 pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.2);color:#FCD34D;'>⚠️ تدقيق ناقص ({sess_info['done_count']}/{sess_info['total_count']})</span>"
-                        if overdue:
-                            pills_html += "<span class='mx-pill' style='background:rgba(239,68,68,0.24);color:#FCA5A5;'>🔴 متأخر</span>"
+
                         if doc_id_counts.get(d_id, 0) > 1:
                             pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
@@ -1123,7 +1303,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 "المرحلة الإدارية",
                                 stage_options,
                                 index=stage_options.index(cur_status),
-                                format_func=lambda s: f"{s} (حالية)" if (s == cur_status and s not in ADMIN_STAGES) else s,
+                                format_func=lambda s, cs=cur_status: format_stage_dropdown(s, cs),
                                 key=f"mx_s_{uid}",
                                 label_visibility="collapsed",
                             )
@@ -1131,7 +1311,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                             h_title.markdown(
                                 f"<div class='mx-header-bar' style='background:{bg_tint};border-right:5px solid {accent_color};'>"
                                 f"<a class='mx-title-link' href='https://docs.google.com/document/d/{d_id}/edit' target='_blank'>📄 {safe_doc_name}</a>"
-                                f"<div>{pills_html}</div>"
+                                f"<div class='mx-pills-wrap'>{pills_html}</div>"
                                 f"</div>",
                                 unsafe_allow_html=True,
                             )
@@ -1142,19 +1322,16 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
 
                             c_rec, c_rev, c_tr, c_lbl_vol = st.columns([2.6, 2.6, 2.6, 1.0])
 
-                            cur_t = t.get("translator", "")
                             row_t_opts = base_t_opts if cur_t in base_t_opts else base_t_opts + [cur_t]
-                            cur_r = t.get("reviewer", "")
                             row_r_opts = base_r_opts if cur_r in base_r_opts else base_r_opts + [cur_r]
-                            cur_rec = t.get("recorder", "")
                             row_rec_opts = base_rec_opts if cur_rec in base_rec_opts else base_rec_opts + [cur_rec]
 
-                            tr_cls = "mx-role-head mx-role-trans" + (" mx-role-active" if cur_phase == "Translation" else "")
-                            rev_cls = "mx-role-head mx-role-rev" + (" mx-role-active" if cur_phase == "Review" else "")
-                            rec_cls = "mx-role-head mx-role-rec" + (" mx-role-active" if cur_phase == "Recording" else "")
+                            tr_cls, tr_lbl = get_role_header_meta("Translation", cur_status, cur_phase, cur_t, cur_rec)
+                            rev_cls, rev_lbl = get_role_header_meta("Review", cur_status, cur_phase, cur_t, cur_rec)
+                            rec_cls, rec_lbl = get_role_header_meta("Recording", cur_status, cur_phase, cur_t, cur_rec)
 
                             with c_rec:
-                                st.markdown(f"<div class='{rec_cls}'>🎙️ المسجل</div>", unsafe_allow_html=True)
+                                st.markdown(f"<div class='{rec_cls}'>{rec_lbl}</div>", unsafe_allow_html=True)
                                 new_rec = st.selectbox(
                                     "المسجل",
                                     row_rec_opts,
@@ -1164,7 +1341,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     label_visibility="collapsed",
                                 )
                             with c_rev:
-                                st.markdown(f"<div class='{rev_cls}'>🔵 المدقق</div>", unsafe_allow_html=True)
+                                st.markdown(f"<div class='{rev_cls}'>{rev_lbl}</div>", unsafe_allow_html=True)
                                 new_r = st.selectbox(
                                     "المدقق",
                                     row_r_opts,
@@ -1174,7 +1351,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     label_visibility="collapsed",
                                 )
                             with c_tr:
-                                st.markdown(f"<div class='{tr_cls}'>🟠 المترجم</div>", unsafe_allow_html=True)
+                                st.markdown(f"<div class='{tr_cls}'>{tr_lbl}</div>", unsafe_allow_html=True)
                                 new_t = st.selectbox(
                                     "المترجم",
                                     row_t_opts,
@@ -1184,13 +1361,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     label_visibility="collapsed",
                                 )
                             with c_lbl_vol:
-                                st.markdown("<div style='height:34px;'></div><div class='mx-row-label'>الخدم</div>", unsafe_allow_html=True)
+                                st.markdown("<div style='height:36px;'></div><div class='mx-row-label'>الخدم</div>", unsafe_allow_html=True)
 
                             d_rec, d_rev, d_tr, d_lbl_date = st.columns([2.6, 2.6, 2.6, 1.0])
-                            orig_t_date = parse_sheet_date(t.get("t_due", ""))
-                            orig_r_date = parse_sheet_date(t.get("r_due", ""))
-                            orig_rec_date = parse_sheet_date(t.get("rec_due", ""))
-
                             new_rec_date = d_rec.date_input(
                                 "موعد التسجيل",
                                 value=orig_rec_date,
