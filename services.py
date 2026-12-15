@@ -116,23 +116,56 @@ def parse_sheet_date(d_str):
     if not s:
         return None
 
-    for fmt in ("%m/%d/%Y", "%Y-%m-%d", "%d/%m/%Y", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d %b %Y"):
+    # 1. Full-year and 2-digit-year formats (unambiguous first)
+    full_formats = (
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d-%b-%Y",
+        "%d-%B-%Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d-%b-%y",
+        "%b-%d-%y",
+        "%m/%d/%Y",
+        "%d/%m/%Y",
+        "%m-%d-%Y",
+        "%d-%m-%Y",
+        "%m/%d/%y",
+        "%d/%m/%y",
+    )
+    for fmt in full_formats:
         try:
             return datetime.strptime(s, fmt).date()
         except Exception:
             continue
 
+    # 2. Legacy yearless formats (e.g., "Jan 05", "5-Jan", "Jan-05")
+    # Pick the valid date across (year-1, year, year+1) closest to today.
     today = datetime.today().date()
-    for fmt in ("%b %d %Y", "%B %d %Y", "%d %b %Y"):
-        try:
-            parsed = datetime.strptime(f"{s} {today.year}", fmt).date()
-            if (parsed - today).days < -180:
-                parsed = parsed.replace(year=today.year + 1)
-            elif (parsed - today).days > 180:
-                parsed = parsed.replace(year=today.year - 1)
-            return parsed
-        except Exception:
-            continue
+    yearless_formats = (
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d-%b %Y",
+        "%b-%d %Y",
+        "%d-%B %Y",
+        "%B-%d %Y",
+    )
+    for fmt in yearless_formats:
+        candidates = []
+        for yr in (today.year - 1, today.year, today.year + 1):
+            try:
+                candidates.append(datetime.strptime(f"{s} {yr}", fmt).date())
+            except Exception:
+                continue
+        if candidates:
+            return min(candidates, key=lambda dt: abs((dt - today).days))
+
     return None
 
 def get_phase_from_status(status):
@@ -359,6 +392,7 @@ def transition_task_and_notify(
         d_id, doc_name, new_t, new_r, new_rec, new_s,
         task.get("final_due", ""), new_t_due, new_r_due, new_rec_due,
         audio_link=task.get("audio_link", ""),
+        row_index=task.get("row_index"),
     )
 
     old_phase = get_phase_from_status(cur_status)
@@ -525,31 +559,59 @@ def overwrite_sheet_data(range_name, data_matrix):
     ).execute()
     clear_all_caches()
 
-def assign_task_to_sheet(doc_id, doc_name, t_email, r_email, rec_email, status, final_due, t_due="", r_due="", rec_due="", audio_link=""):
+def assign_task_to_sheet(
+    doc_id,
+    doc_name,
+    t_email,
+    r_email,
+    rec_email,
+    status,
+    final_due,
+    t_due="",
+    r_due="",
+    rec_due="",
+    audio_link="",
+    row_index=None,
+):
     _, _, sheets_svc = get_google_services()
     assignments = _fetch_assignments_live()
-    row_idx = None
+    target_row_idx = None
     existing_audio = ""
-    for row in assignments:
-        if row.get("doc_id") == doc_id:
-            row_idx = row.get("row_index")
-            existing_audio = row.get("audio_link", "")
-            break
+
+    # Prefer exact row_index when provided and still matching doc_id
+    if row_index:
+        for row in assignments:
+            if row.get("row_index") == row_index and row.get("doc_id") == doc_id:
+                target_row_idx = row_index
+                existing_audio = row.get("audio_link", "")
+                break
+
+    if not target_row_idx:
+        for row in assignments:
+            if row.get("doc_id") == doc_id:
+                target_row_idx = row.get("row_index")
+                existing_audio = row.get("audio_link", "")
+                break
 
     final_audio = audio_link if audio_link else existing_audio
-    body = {"values": [[doc_id, doc_name, t_email, r_email, rec_email, status, final_due, final_audio, t_due, r_due, rec_due]]}
-    if row_idx:
+    body = {
+        "values": [[
+            doc_id, doc_name, t_email, r_email, rec_email,
+            status, final_due, final_audio, t_due, r_due, rec_due,
+        ]]
+    }
+    if target_row_idx:
         sheets_svc.spreadsheets().values().update(
             spreadsheetId=GLOSSARY_SPREADSHEET_ID,
-            range=f"'Assignments'!A{row_idx}:K{row_idx}",
-            valueInputOption="USER_ENTERED",
+            range=f"'Assignments'!A{target_row_idx}:K{target_row_idx}",
+            valueInputOption="RAW",
             body=body,
         ).execute()
     else:
         sheets_svc.spreadsheets().values().append(
             spreadsheetId=GLOSSARY_SPREADSHEET_ID,
             range=ASSIGNMENTS_RANGE,
-            valueInputOption="USER_ENTERED",
+            valueInputOption="RAW",
             insertDataOption="INSERT_ROWS",
             body=body,
         ).execute()
@@ -562,7 +624,7 @@ def update_assignment_status(doc_id, new_status):
             sheets_svc.spreadsheets().values().update(
                 spreadsheetId=GLOSSARY_SPREADSHEET_ID,
                 range=f"'Assignments'!F{task['row_index']}",
-                valueInputOption="USER_ENTERED",
+                valueInputOption="RAW",
                 body={"values": [[new_status]]},
             ).execute()
             break
@@ -575,7 +637,7 @@ def update_assignment_audio_link(doc_id, link):
             sheets_svc.spreadsheets().values().update(
                 spreadsheetId=GLOSSARY_SPREADSHEET_ID,
                 range=f"'Assignments'!H{task['row_index']}",
-                valueInputOption="USER_ENTERED",
+                valueInputOption="RAW",
                 body={"values": [[link]]},
             ).execute()
             break
