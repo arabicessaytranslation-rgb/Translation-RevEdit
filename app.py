@@ -306,7 +306,7 @@ if not sheets_service:
 # 1B. ADMIN-ONLY INSTANT TRANSLATOR RENDERER
 # ==========================================
 def _clear_admin_translator_state():
-    st.session_state.pop("admin_tr_result", None)
+    st.session_state["admin_tr_result"] = None
     st.session_state["admin_tr_source_input"] = ""
     st.session_state["admin_tr_context_hint"] = ""
 
@@ -316,6 +316,8 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
     if not is_admin or st.session_state.get("user_role") != "admin":
         st.error("⛔ هذه الأداة مخصصة للإدارة فقط.")
         return
+
+    glossary_pairs = glossary_pairs or []
 
     st.subheader("🌐 مترجم الإدارة الفوري (أعلى دقة)")
     st.caption(
@@ -389,7 +391,8 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
         w_count = len(source_text.split())
         st.caption(f"📊 الإحصائيات: **{w_count}** كلمة | **{p_count}** فقرة")
 
-    has_result = bool(st.session_state.get("admin_tr_result", {}).get("ok"))
+    current_res = st.session_state.get("admin_tr_result")
+    has_result = isinstance(current_res, dict) and bool(current_res.get("ok"))
 
     b1, b2, b3 = st.columns([2, 2, 1])
     with b1:
@@ -441,7 +444,7 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
             st.rerun()
 
     if run_deep_polish and has_result:
-        prev_res = st.session_state["admin_tr_result"]
+        prev_res = current_res or {}
         prog_bar = st.progress(0.0, text="🪄 جاري تعميق الصياغة الأدبية (Pass 3)...")
 
         def _on_polish_progress(done, total, model_name):
@@ -458,15 +461,16 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
             on_batch_done=_on_polish_progress,
         )
         prog_bar.empty()
-        if pol_res.get("ok"):
+        if isinstance(pol_res, dict) and pol_res.get("ok"):
             pol_res["deep_polished"] = True
             st.session_state["admin_tr_result"] = pol_res
             st.rerun()
         else:
-            st.error(f"❌ {pol_res.get('error', 'تعذر تعميق الصياغة.')}")
+            err_msg = pol_res.get("error", "تعذر تعميق الصياغة.") if isinstance(pol_res, dict) else "تعذر تعميق الصياغة."
+            st.error(f"❌ {err_msg}")
 
     res = st.session_state.get("admin_tr_result")
-    if res:
+    if isinstance(res, dict):
         if not res.get("ok"):
             st.error(f"❌ {res.get('error', 'حدث خطأ أثناء الترجمة.')}")
         else:
@@ -524,11 +528,11 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
                     for s in segs:
                         col_en, col_ar = st.columns(2)
                         with col_en:
-                            st.markdown(f"**EN #{s['id']}**")
-                            st.write(s["english"])
+                            st.markdown(f"**EN #{s.get('id', '')}**")
+                            st.write(s.get("english", ""))
                         with col_ar:
-                            st.markdown(f"**AR #{s['id']}**")
-                            safe_seg = html_lib.escape(s["arabic"]).replace("\n", "<br>")
+                            st.markdown(f"**AR #{s.get('id', '')}**")
+                            safe_seg = html_lib.escape(s.get("arabic", "")).replace("\n", "<br>")
                             st.markdown(
                                 f"<div dir='rtl' style='text-align:right; line-height:1.85;'>{safe_seg}</div>",
                                 unsafe_allow_html=True,
