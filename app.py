@@ -385,11 +385,14 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         return "#64748B", "rgba(100, 116, 139, 0.12)"
 
     def resolve_updated_due(new_dt, orig_dt, orig_str):
-        if new_dt == orig_dt:
-            return orig_str
         if new_dt is None:
-            return ""
-        return new_dt.strftime("%b %d")
+            return orig_str if orig_dt is None else ""
+        return new_dt.strftime("%b %d, %Y")
+
+    def clear_matrix_widget_keys():
+        for k in list(st.session_state.keys()):
+            if k.startswith("mx_"):
+                del st.session_state[k]
 
     # ---------------------------------------------------------
     # TAB 1: THE PIPELINE
@@ -807,7 +810,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                 r_due = t_due + timedelta(days=max(1, int(total_days * 0.35)))
                                                 rec_due = r_due + timedelta(days=max(1, int(total_days * 0.20)))
 
-                                                s_t_due, s_r_due, s_rec_due = t_due.strftime("%b %d"), r_due.strftime("%b %d"), rec_due.strftime("%b %d")
+                                                s_t_due = t_due.strftime("%b %d, %Y")
+                                                s_r_due = r_due.strftime("%b %d, %Y")
+                                                s_rec_due = rec_due.strftime("%b %d, %Y")
                                                 s_final = sub_date.strftime("%b %d, %Y")
 
                                                 loads_t = {e: 0 for e in pool_t}
@@ -880,6 +885,8 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                     format_role_notification_email(pt["reviewer"], pt["doc_name"], pt["doc_id"], "Review", t_n, r_n, "", pt["s_r_due"])
                                                 )
                                         sent_cnt, mail_errs = send_bulk_system_emails(emails_to_send)
+                                        clear_all_caches()
+                                        clear_matrix_widget_keys()
                                         if mail_errs:
                                             st.session_state["admin_ai_notice"] = ("warning", f"✅ تم التوزيع ({sent_cnt} إيميل) مع تنبيه: {mail_errs[0]}")
                                         else:
@@ -934,6 +941,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 if client_email.strip():
                                     msgs.append({"to": client_email.strip(), "subject": f"New 12-Step Literature Available: {success_files_count} Deliverables", "body": msg_body})
                                 send_bulk_system_emails(msgs)
+                                clear_matrix_widget_keys()
                                 st.success(f"Deployed {success_files_count} files!")
                                 time.sleep(1.5)
                                 st.rerun()
@@ -963,6 +971,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                         if client_email.strip():
                                             msgs.append({"to": client_email.strip(), "subject": f"New 12-Step Literature Available: {rt.get('doc_name')}", "body": msg_body})
                                         send_bulk_system_emails(msgs)
+                                        clear_matrix_widget_keys()
                                         st.success("Deployed!")
                                         time.sleep(1.2)
                                         st.rerun()
@@ -982,6 +991,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             else:
                 st.session_state["admin_last_refresh"] = curr_time
                 clear_all_caches()
+                clear_matrix_widget_keys()
                 st.rerun()
 
         if not active_tasks:
@@ -1263,6 +1273,9 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                     save_errors.append(f"{t_orig.get('doc_name')}: {row_err}")
 
                             total_emails_sent, mail_errs = send_bulk_system_emails(matrix_email_outbox)
+                            if updated_rows > 0:
+                                clear_all_caches()
+                                clear_matrix_widget_keys()
 
                         if save_errors:
                             st.session_state["admin_ai_notice"] = (
@@ -1494,6 +1507,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             st.write("Scan the active pipeline and email anyone who has missed their phase deadline.")
             if st.button("🔔 Send Overdue Reminders", type="primary", key="send_overdue_btn"):
                 with st.spinner("Scanning deadlines..."):
+                    fetch_assignments.clear()
                     active = [t for t in fetch_assignments() if t.get("status") not in [STATUS_SUBMITTED, STATUS_REC_COMPLETED]]
                     overdue_outbox = []
                     today = datetime.today().date()
@@ -2001,6 +2015,7 @@ if approved_count == total_segments and total_segments > 0:
                     if not success:
                         st.error(f"❌ فشل رفع الترجمة إلى Google Drive: {err_msg}")
                     else:
+                        fetch_assignments.clear()
                         fresh_assignments = fetch_assignments()
                         fresh_task = next((t for t in fresh_assignments if t.get("doc_id") == file_id), task)
                         t_email, r_email, rec_email = fresh_task.get("translator", ""), fresh_task.get("reviewer", ""), fresh_task.get("recorder", "")
