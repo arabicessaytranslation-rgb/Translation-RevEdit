@@ -13,6 +13,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from ai_engine import (
+    deep_polish_admin_segments,
+    get_admin_best_models,
     get_api_key_list,
     get_filtered_live_models,
     import_existing_drive_translation,
@@ -22,6 +24,7 @@ from ai_engine import (
     run_translator_ai_pipeline,
     summarize_segments,
     test_ai_engine_sample,
+    translate_admin_adhoc_text,
 )
 from services import (
     ADMIN_REFRESH_COOLDOWN_SECONDS,
@@ -298,6 +301,243 @@ docs_service, drive_service, sheets_service = get_google_services()
 if not sheets_service:
     st.stop()
 
+
+# ==========================================
+# 1B. ADMIN-ONLY INSTANT TRANSLATOR RENDERER
+# ==========================================
+def _clear_admin_translator_state():
+    st.session_state.pop("admin_tr_result", None)
+    st.session_state["admin_tr_source_input"] = ""
+    st.session_state["admin_tr_context_hint"] = ""
+
+
+def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
+    """Strictly Admin-only highest-accuracy paragraph & article translator."""
+    if not is_admin or st.session_state.get("user_role") != "admin":
+        st.error("⛔ هذه الأداة مخصصة للإدارة فقط.")
+        return
+
+    st.subheader("🌐 مترجم الإدارة الفوري (أعلى دقة)")
+    st.caption(
+        "ترجمة فورية لأي فقرة أو مقال كامل بأولوية نماذج Pro + المراجعة الآلية المزدوجة (2-Pass) "
+        "+ فحص القاموس تلقائياً دون أي تعديل على Google Drive أو جداول المهام."
+    )
+
+    c1, c2 = st.columns(2)
+    gender_options = {
+        "تلقائي (حسب النص)": "auto",
+        "مذكر (Male)": "male",
+        "مؤنث (Female)": "female",
+        "جمع / نحن (Plural)": "plural",
+        "محايد / غير شخصي (Neutral)": "neutral",
+    }
+    tone_options = {
+        "قصة تعافي شخصية (أسلوب الزمالة الدافئ)": "12-Step Personal Story (humble, warm, honest, non-moralizing fellowship voice)",
+        "قراءة أو نص أدبي تعافي (رصين وملهم)": "12-Step Recovery Literature Reading (lucid, resonant, dignified Modern Standard Arabic)",
+        "إعلان أو رسالة رسمية للفريق": "Formal Fellowship Announcement (clear, courteous, structured Arabic)",
+        "مقال عام (فصيح وسلس)": "General High-Quality Literary Arabic (accurate, natural, idiomatic)",
+    }
+
+    with c1:
+        gender_label = st.selectbox(
+            "جنس المتحدث / الضمائر",
+            options=list(gender_options.keys()),
+            key="admin_tr_gender",
+        )
+    with c2:
+        tone_label = st.selectbox(
+            "أسلوب ونبرة الترجمة",
+            options=list(tone_options.keys()),
+            key="admin_tr_tone",
+        )
+
+    context_hint = st.text_input(
+        "ملاحظة سياقية اختيارية (مثال: المتحدثة أم تروي تجربتها في الخطوة الرابعة)",
+        placeholder="اختياري — مفيد جداً عند لصق فقرة واحدة معزولة...",
+        key="admin_tr_context_hint",
+    )
+
+    t1, t2, t3 = st.columns(3)
+    with t1:
+        use_glossary = st.checkbox(
+            f"تطبيق القاموس الرسمي ({len(glossary_pairs)} مصطلح)",
+            value=True,
+            key="admin_tr_use_glossary",
+        )
+    with t2:
+        use_pro = st.checkbox(
+            "أولوية نماذج Pro (أعلى دقة)",
+            value=True,
+            key="admin_tr_use_pro",
+        )
+    with t3:
+        use_two_pass = st.checkbox(
+            "المراجعة الآلية المزدوجة (2-Pass)",
+            value=True,
+            key="admin_tr_two_pass",
+        )
+
+    source_text = st.text_area(
+        "النص الإنجليزي (فقرة واحدة أو مقال كامل)",
+        height=210,
+        placeholder="الصق هنا أي فقرة أو مقال باللغة الإنجليزية...",
+        key="admin_tr_source_input",
+    )
+
+    if source_text.strip():
+        p_count = len([p for p in source_text.splitlines() if p.strip()])
+        w_count = len(source_text.split())
+        st.caption(f"📊 الإحصائيات: **{w_count}** كلمة | **{p_count}** فقرة")
+
+    has_result = bool(st.session_state.get("admin_tr_result", {}).get("ok"))
+
+    b1, b2, b3 = st.columns([2, 2, 1])
+    with b1:
+        run_translate = st.button(
+            "✨ ترجمة بأعلى دقة",
+            type="primary",
+            use_container_width=True,
+            key="admin_tr_run_btn",
+        )
+    with b2:
+        run_deep_polish = st.button(
+            "🪄 تعميق الصياغة الأدبية (Pass 3)",
+            disabled=not has_result,
+            use_container_width=True,
+            key="admin_tr_polish_btn",
+        )
+    with b3:
+        st.button(
+            "🗑️ مسح",
+            use_container_width=True,
+            key="admin_tr_clear_btn",
+            on_click=_clear_admin_translator_state,
+        )
+
+    if run_translate:
+        if not source_text.strip():
+            st.warning("الرجاء لصق النص الإنجليزي أولاً.")
+        else:
+            prog_bar = st.progress(0.0, text="⏳ جاري تهيئة محرك الترجمة...")
+
+            def _on_progress(done, total, model_name):
+                ratio = min(max(done / max(total, 1), 0.05), 1.0)
+                m_lbl = f" ({model_name})" if model_name else ""
+                prog_bar.progress(ratio, text=f"⚙️ المرحلة {done} من {total}{m_lbl}...")
+
+            active_glossary = glossary_pairs if use_glossary else []
+            res = translate_admin_adhoc_text(
+                source_text=source_text,
+                glossary_pairs=active_glossary,
+                narrator_gender=gender_options[gender_label],
+                tone_preset=tone_options[tone_label],
+                context_hint=context_hint,
+                use_pro_models=use_pro,
+                auto_polish=use_two_pass,
+                on_batch_done=_on_progress,
+            )
+            prog_bar.empty()
+            st.session_state["admin_tr_result"] = res
+            st.rerun()
+
+    if run_deep_polish and has_result:
+        prev_res = st.session_state["admin_tr_result"]
+        prog_bar = st.progress(0.0, text="🪄 جاري تعميق الصياغة الأدبية (Pass 3)...")
+
+        def _on_polish_progress(done, total, model_name):
+            ratio = min(max(done / max(total, 1), 0.05), 1.0)
+            m_lbl = f" ({model_name})" if model_name else ""
+            prog_bar.progress(ratio, text=f"🪄 تنقيح الدفعة {done} من {total}{m_lbl}...")
+
+        active_glossary = glossary_pairs if use_glossary else []
+        pol_res = deep_polish_admin_segments(
+            segments=prev_res.get("segments", []),
+            glossary_pairs=active_glossary,
+            manual_brief=prev_res.get("manual_brief", ""),
+            use_pro_models=use_pro,
+            on_batch_done=_on_polish_progress,
+        )
+        prog_bar.empty()
+        if pol_res.get("ok"):
+            pol_res["deep_polished"] = True
+            st.session_state["admin_tr_result"] = pol_res
+            st.rerun()
+        else:
+            st.error(f"❌ {pol_res.get('error', 'تعذر تعميق الصياغة.')}")
+
+    res = st.session_state.get("admin_tr_result")
+    if res:
+        if not res.get("ok"):
+            st.error(f"❌ {res.get('error', 'حدث خطأ أثناء الترجمة.')}")
+        else:
+            st.divider()
+            badge = " • ✨ Pass 3 (تنقيح أدبي)" if res.get("deep_polished") else ""
+            st.markdown(
+                f"**النموذج المستخدم:** `{res.get('model_used', 'unknown')}` | "
+                f"**الزمن:** `{res.get('elapsed', 0)} ثانية`{badge}"
+            )
+
+            safe_html = html_lib.escape(res.get("arabic_text", "")).replace("\n", "<br>")
+            st.markdown(
+                f"""
+                <div dir="rtl" style="
+                    background-color: #f8fafc;
+                    color: #0f172a;
+                    border: 1px solid #cbd5e1;
+                    border-right: 4px solid #10B981;
+                    border-radius: 8px;
+                    padding: 18px 22px;
+                    font-family: 'Cairo', sans-serif;
+                    font-size: 1.08rem;
+                    line-height: 1.95;
+                    text-align: right;
+                    margin-bottom: 12px;
+                ">{safe_html}</div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            dl_col, copy_col = st.columns([1, 2])
+            with dl_col:
+                st.download_button(
+                    label="⬇️ تحميل كملف نصي (.txt)",
+                    data=res.get("arabic_text", ""),
+                    file_name="admin_translation_ar.txt",
+                    mime="text/plain; charset=utf-8",
+                    use_container_width=True,
+                    key="admin_tr_download_btn",
+                )
+            with copy_col:
+                with st.expander("📋 نسخ سريع (اضغط أيقونة النسخ أعلى اليمين)", expanded=False):
+                    st.code(res.get("arabic_text", ""), language=None)
+
+            matched_gl = res.get("matched_glossary", "None")
+            if matched_gl and matched_gl != "None":
+                st.info(f"📖 **المصطلحات المطبّقة من القاموس:** {matched_gl}")
+
+            if res.get("audit_notes"):
+                st.caption(f"📝 **ملاحظات المراجعة الداخلية:** {res['audit_notes']}")
+
+            segs = res.get("segments", [])
+            if len(segs) > 1:
+                with st.expander(f"🔍 مقارنة الفقرات ({len(segs)} فقرة)", expanded=False):
+                    for s in segs:
+                        col_en, col_ar = st.columns(2)
+                        with col_en:
+                            st.markdown(f"**EN #{s['id']}**")
+                            st.write(s["english"])
+                        with col_ar:
+                            st.markdown(f"**AR #{s['id']}**")
+                            safe_seg = html_lib.escape(s["arabic"]).replace("\n", "<br>")
+                            st.markdown(
+                                f"<div dir='rtl' style='text-align:right; line-height:1.85;'>{safe_seg}</div>",
+                                unsafe_allow_html=True,
+                            )
+                            if s.get("audit_notes"):
+                                st.caption(f"📝 {s['audit_notes']}")
+                        st.markdown("---")
+
+
 # ==========================================
 # 2. LOGIN & SESSION STATE INIT
 # ==========================================
@@ -366,6 +606,7 @@ for k, default_val in [
     ("last_audio_error", ""),
     ("auto_dispatch_open", False),
     ("admin_ai_notice", None),
+    ("admin_tr_result", None),
 ]:
     if k not in st.session_state:
         st.session_state[k] = default_val
@@ -380,11 +621,12 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         st.session_state.clear()
         st.rerun()
 
-    tab_pipe, tab_team, tab_sys, tab_ai = st.tabs([
+    tab_pipe, tab_team, tab_sys, tab_ai, tab_admin_tr = st.tabs([
         "🚀 The Pipeline",
         "👥 Team Operations",
         "⚙️ System Tools",
         "🧪 AI Lab",
+        "🌐 مترجم الإدارة",
     ])
     vols = fetch_volunteers()
     sessions_map = fetch_sessions_map()
@@ -627,7 +869,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                 active_keys = get_api_key_list()
                                 st.write("### ⚡ 2. الترجمة السريعة المسبقة (قبل التوزيع)")
                                 st.caption(
-                                    f"تقطيع ذكي آمن + مسرد مجهري ({glossary_count_admin} مصطلح) + توازي على {len(active_keys)} مفتاح مع مهلة اتصال وتحديث لحظي."
+                                    f"تقطيع ذكي آمن + مسرد مجهري ({glossary_count_admin} مصطلح) + مراجعة آلية مزدوجة (2-Pass) + توازي على {len(active_keys)} مفتاح."
                                 )
 
                                 ready_to_dispatch_docs = []
@@ -748,7 +990,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                             b_doc, b_cur, b_tot, b_mod = event_queue.get_nowait()
                                                             status_box.info(
                                                                 f"⚡ قيد الترجمة ({done_jobs}/{len(work_queue)} مكتملة | {int(time.time() - t0)}ث) — "
-                                                                f"{b_doc}: دفعة {b_cur}/{b_tot} ({b_mod or 'جارٍ...'})"
+                                                                f"{b_doc}: مرحلة {b_cur}/{b_tot} ({b_mod or 'جارٍ...'})"
                                                             )
                                                         except queue.Empty:
                                                             break
@@ -888,7 +1130,7 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                                                     paras, glossary_pairs_admin,
                                                     on_batch_done=lambda cur, tot, m: (
                                                         prog.progress(cur / max(tot, 1)),
-                                                        live_msg.info(f"⚡ الدفعة {cur}/{tot} — النموذج: {m or 'جارٍ...'} ({int(time.time() - t0)}ث)"),
+                                                        live_msg.info(f"⚡ المرحلة {cur}/{tot} — النموذج: {m or 'جارٍ...'} ({int(time.time() - t0)}ث)"),
                                                     ),
                                                     error_sink=errs,
                                                 )
@@ -1805,7 +2047,12 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
             if c_diag1.button("🔍 فحص المفاتيح والنماذج الحية", use_container_width=True, key="ai_lab_check_models"):
                 keys = get_api_key_list()
                 models = get_filtered_live_models(force_refresh=True)
-                st.info(f"🔑 عدد المفاتيح المفعّلة: **{len(keys)}** | النماذج النصية الحية المصفّاة بالترتيب:\n`{', '.join(models)}`")
+                admin_models = get_admin_best_models(force_refresh=True)
+                st.info(
+                    f"🔑 عدد المفاتيح المفعّلة: **{len(keys)}**\n\n"
+                    f"⚡ **نماذج خط العمل (المتطوعون):**\n`{', '.join(models)}`\n\n"
+                    f"👑 **نماذج مترجم الإدارة (Pro أولاً):**\n`{', '.join(admin_models)}`"
+                )
 
             sample_en = c_diag2.text_area(
                 "نص إنجليزي تجريبي للاختبار السريع:",
@@ -1822,6 +2069,15 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
                         st.caption(f"💡 المسرد المطابق: {res['glossary_notes']}")
                     else:
                         st.error(f"❌ فشل الاختبار: {res.get('error')}")
+
+    # ---------------------------------------------------------
+    # TAB 5: ADMIN-ONLY BEST-QUALITY TRANSLATOR
+    # ---------------------------------------------------------
+    with tab_admin_tr:
+        render_admin_best_translator_tab(
+            glossary_pairs_admin,
+            is_admin=(st.session_state.get("user_role") == "admin"),
+        )
 
     st.stop()
 
@@ -2055,7 +2311,7 @@ if st.session_state.get("processed_data") is None:
                 paras, glossary_pairs,
                 on_batch_done=lambda cur, tot, m: (
                     progress_bar.progress(cur / max(tot, 1)),
-                    live_status.info(f"⚡ الدفعة {cur}/{tot} ({m or 'جارٍ...'})..."),
+                    live_status.info(f"⚡ المرحلة {cur}/{tot} ({m or 'جارٍ...'})..."),
                 ),
                 error_sink=errs,
             )
