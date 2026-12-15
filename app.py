@@ -152,17 +152,37 @@ def apply_custom_css():
         }
         .mx-pill {
             display: inline-block;
-            font-family: 'Cairo', sans-serif;
+            font-family: 'Cairo', 'Inter', sans-serif;
             font-size: 12px;
             font-weight: 700;
             padding: 3px 10px;
             border-radius: 999px;
             white-space: nowrap;
+            vertical-align: middle;
         }
         .mx-pill-stage {
             font-size: 13px;
             font-weight: 800;
             padding: 3px 12px;
+        }
+        .vol-meta-bar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            margin: 4px 0 10px 0;
+            font-size: 13px;
+            line-height: 1.5;
+        }
+        .vol-meta-sep {
+            opacity: 0.45;
+        }
+        .vol-code {
+            background: rgba(148, 163, 184, 0.16);
+            padding: 2px 7px;
+            border-radius: 5px;
+            font-size: 12px;
+            font-weight: 600;
         }
         .mx-row-label {
             direction: rtl;
@@ -300,6 +320,114 @@ components.html(
 docs_service, drive_service, sheets_service = get_google_services()
 if not sheets_service:
     st.stop()
+
+
+# ==========================================
+# 1A. SHARED DEADLINE COUNTDOWN HELPERS
+# ==========================================
+def get_role_due_str(task, role_mode):
+    if not task:
+        return ""
+    if role_mode == "Translator Mode":
+        raw = task.get("t_due", "")
+    elif role_mode == "Reviewer Mode":
+        raw = task.get("r_due", "")
+    elif role_mode == "Recorder Mode":
+        raw = task.get("rec_due", "")
+    else:
+        raw = ""
+    return str(raw).strip() if raw else ""
+
+
+def build_countdown_pill_html(due_dt, today_dt=None, bilingual=False):
+    if isinstance(due_dt, str):
+        due_dt = parse_sheet_date(due_dt)
+    elif isinstance(due_dt, datetime):
+        due_dt = due_dt.date()
+    if not due_dt:
+        return ""
+    if today_dt is None:
+        today_dt = datetime.today().date()
+    diff = (due_dt - today_dt).days
+    if diff < 0:
+        late = abs(diff)
+        if late == 1:
+            ar_txt = "متأخر بيوم واحد"
+        elif late == 2:
+            ar_txt = "متأخر بيومين"
+        elif 3 <= late <= 10:
+            ar_txt = f"متأخر {late} أيام"
+        else:
+            ar_txt = f"متأخر {late} يوماً"
+        if bilingual:
+            en_txt = f"Overdue by {late} {'day' if late == 1 else 'days'}"
+            txt = f"🔴 {en_txt} • {ar_txt}"
+        else:
+            txt = f"🔴 {ar_txt}"
+        return (
+            f"<span class='mx-pill' "
+            f"style='background:rgba(239,68,68,0.26);color:#FCA5A5;border:1px solid rgba(239,68,68,0.5);'>{txt}</span>"
+        )
+    if diff == 0:
+        txt = "⚠️ Due Today • التسليم اليوم" if bilingual else "⚠️ التسليم اليوم"
+        return (
+            f"<span class='mx-pill' "
+            f"style='background:rgba(245,158,11,0.25);color:#FCD34D;border:1px solid rgba(245,158,11,0.5);'>"
+            f"{txt}</span>"
+        )
+    if diff == 1:
+        txt = "⏳ Due Tomorrow • التسليم غداً" if bilingual else "⏳ التسليم غداً"
+        return (
+            f"<span class='mx-pill' "
+            f"style='background:rgba(245,158,11,0.16);color:#FDE68A;border:1px solid rgba(245,158,11,0.35);'>"
+            f"{txt}</span>"
+        )
+    if diff == 2:
+        ar_txt = "متبقي يومان"
+    elif 3 <= diff <= 10:
+        ar_txt = f"متبقي {diff} أيام"
+    else:
+        ar_txt = f"متبقي {diff} يوماً"
+    if bilingual:
+        txt = f"⏳ {diff} days left • {ar_txt}"
+    else:
+        txt = f"⏳ {ar_txt}"
+    return (
+        f"<span class='mx-pill' "
+        f"style='background:rgba(16,185,129,0.16);color:#6EE7B7;border:1px solid rgba(16,185,129,0.32);'>{txt}</span>"
+    )
+
+
+def _format_ar_task_count(count, kind):
+    if kind == "overdue":
+        if count == 1:
+            return "مهمة واحدة متأخرة"
+        if count == 2:
+            return "مهمتان متأخرتان"
+        if 3 <= count <= 10:
+            return f"{count} مهام متأخرة"
+        return f"{count} مهمة متأخرة"
+    if count == 1:
+        return "مهمة واحدة تسليمها اليوم"
+    if count == 2:
+        return "مهمتان تسليمهما اليوم"
+    if 3 <= count <= 10:
+        return f"{count} مهام تسليمها اليوم"
+    return f"{count} مهمة تسليمها اليوم"
+
+
+def render_workspace_deadline_bar(task, role_mode):
+    due_str = get_role_due_str(task, role_mode)
+    safe_due = html_lib.escape(due_str if due_str else "N/A")
+    countdown_pill = build_countdown_pill_html(due_str, bilingual=True)
+    st.markdown(
+        f"<div class='vol-meta-bar'>"
+        f"<span class='vol-meta-text'>📅 <strong>Phase Deadline • موعد التسليم:</strong> "
+        f"<code class='vol-code'>{safe_due}</code></span>"
+        f"{countdown_pill}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
 
 
 # ==========================================
@@ -678,47 +806,6 @@ if st.session_state.get("app_mode") == "Coordinator Hub" and not st.session_stat
         return (
             f"<span class='mx-pill mx-pill-stage' "
             f"style='background:{bg};color:{fg};border:1px solid {bdr};'>{text}</span>"
-        )
-
-    def build_countdown_pill_html(due_dt, today_dt):
-        if not due_dt:
-            return ""
-        diff = (due_dt - today_dt).days
-        if diff < 0:
-            late = abs(diff)
-            if late == 1:
-                txt = "🔴 متأخر بيوم واحد"
-            elif late == 2:
-                txt = "🔴 متأخر بيومين"
-            elif 3 <= late <= 10:
-                txt = f"🔴 متأخر {late} أيام"
-            else:
-                txt = f"🔴 متأخر {late} يوماً"
-            return (
-                f"<span class='mx-pill' "
-                f"style='background:rgba(239,68,68,0.26);color:#FCA5A5;border:1px solid rgba(239,68,68,0.5);'>{txt}</span>"
-            )
-        if diff == 0:
-            return (
-                "<span class='mx-pill' "
-                "style='background:rgba(245,158,11,0.25);color:#FCD34D;border:1px solid rgba(245,158,11,0.5);'>"
-                "⚠️ التسليم اليوم</span>"
-            )
-        if diff == 1:
-            return (
-                "<span class='mx-pill' "
-                "style='background:rgba(245,158,11,0.16);color:#FDE68A;border:1px solid rgba(245,158,11,0.35);'>"
-                "⏳ التسليم غداً</span>"
-            )
-        if diff == 2:
-            txt = "⏳ متبقي يومان"
-        elif 3 <= diff <= 10:
-            txt = f"⏳ متبقي {diff} أيام"
-        else:
-            txt = f"⏳ متبقي {diff} يوماً"
-        return (
-            f"<span class='mx-pill' "
-            f"style='background:rgba(16,185,129,0.16);color:#6EE7B7;border:1px solid rgba(16,185,129,0.32);'>{txt}</span>"
         )
 
     def get_role_header_meta(role_key, cur_status, cur_phase, cur_t, cur_rec):
@@ -2115,6 +2202,47 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
     if not my_tasks:
         st.success("🎉 You have no pending tasks in your queue. Great job!")
     else:
+        today_dt = datetime.today().date()
+
+        def _urgency_sort_key(t):
+            due_dt = parse_sheet_date(get_role_due_str(t, t.get("task_mode")))
+            if due_dt is None:
+                return (1, 0)
+            return (0, (due_dt - today_dt).days)
+
+        my_tasks.sort(key=_urgency_sort_key)
+
+        overdue_count = 0
+        due_today_count = 0
+        for t in my_tasks:
+            d_dt = parse_sheet_date(get_role_due_str(t, t.get("task_mode")))
+            if d_dt is not None:
+                diff_days = (d_dt - today_dt).days
+                if diff_days < 0:
+                    overdue_count += 1
+                elif diff_days == 0:
+                    due_today_count += 1
+
+        if overdue_count > 0 or due_today_count > 0:
+            en_overdue = f"{overdue_count} overdue {'task' if overdue_count == 1 else 'tasks'}"
+            en_today = f"{due_today_count} {'task' if due_today_count == 1 else 'tasks'} due today"
+            if overdue_count > 0 and due_today_count > 0:
+                st.error(
+                    f"🚨 **Urgent Deadlines:** You have **{en_overdue}** and **{en_today}** — sorted to the top of your queue.\n\n"
+                    f"🚨 **مواعيد عاجلة:** لديك **{_format_ar_task_count(overdue_count, 'overdue')}** "
+                    f"و**{_format_ar_task_count(due_today_count, 'today')}** — تم ترتيبها في أعلى القائمة."
+                )
+            elif overdue_count > 0:
+                st.error(
+                    f"🚨 **Urgent Deadlines:** You have **{en_overdue}** — sorted to the top of your queue.\n\n"
+                    f"🚨 **مواعيد عاجلة:** لديك **{_format_ar_task_count(overdue_count, 'overdue')}** — تم ترتيبها في أعلى القائمة."
+                )
+            else:
+                st.warning(
+                    f"⚠️ **Due Today:** You have **{en_today}** — sorted to the top of your queue.\n\n"
+                    f"⚠️ **التسليم اليوم:** لديك **{_format_ar_task_count(due_today_count, 'today')}** — تم ترتيبها في أعلى القائمة."
+                )
+
         vols = fetch_volunteers()
         for task_idx, task in enumerate(my_tasks):
             with st.container(border=True):
@@ -2127,20 +2255,31 @@ if not st.session_state.get("source_file_id") and st.session_state.get("app_mode
                 r_name = vols.get(task.get("reviewer", ""), {}).get("name", "Pending")
                 rec_name = vols.get(task.get("recorder", ""), {}).get("name", "Pending Match")
 
+                due_str = get_role_due_str(task, task_mode)
+                due_dt = parse_sheet_date(due_str)
+                countdown_pill = build_countdown_pill_html(due_dt, today_dt, bilingual=True)
+
                 if task_mode == "Translator Mode":
-                    due_str = task.get("t_due")
                     roster_ui = f"👥 **Your Editor:** {r_name} &nbsp;|&nbsp; **Audio:** {rec_name}"
                 elif task_mode == "Reviewer Mode":
-                    due_str = task.get("r_due")
                     roster_ui = f"👥 **Translated by:** {t_name} &nbsp;|&nbsp; **Audio:** {rec_name}"
                 else:
-                    due_str = task.get("rec_due")
                     roster_ui = f"👥 **Translator:** {t_name} &nbsp;|&nbsp; **Editor:** {r_name}"
 
                 badge = "🟠" if "Assigned" in cur_s else ("🟡" if "Started" in cur_s else "⏳")
+                safe_stage = html_lib.escape(f"{badge} {cur_s}")
+                safe_due = html_lib.escape(due_str if due_str else "N/A")
                 with c1:
                     st.markdown(f"### 📄 **[{task.get('doc_name')}](https://docs.google.com/document/d/{task.get('doc_id')}/edit)**")
-                    st.caption(f"Current Stage: `{badge} {cur_s}` | **Phase Deadline:** `{due_str if due_str else 'N/A'}`")
+                    st.markdown(
+                        f"<div class='vol-meta-bar'>"
+                        f"<span class='vol-meta-text'>Current Stage: <code class='vol-code'>{safe_stage}</code></span>"
+                        f"<span class='vol-meta-sep'>|</span>"
+                        f"<span class='vol-meta-text'><strong>Phase Deadline:</strong> <code class='vol-code'>{safe_due}</code></span>"
+                        f"{countdown_pill}"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
                     st.info(roster_ui)
                 with c2:
                     st.write("")
@@ -2176,7 +2315,9 @@ file_id = task.get("doc_id")
 # --- RECORDER WORKSPACE ---
 if app_mode == "Recorder Mode":
     c1, c2 = st.columns([5, 1])
-    c1.markdown(f"## 🎙️ Recording Studio: `{task.get('doc_name')}`")
+    with c1:
+        st.markdown(f"## 🎙️ Recording Studio: `{task.get('doc_name')}`")
+        render_workspace_deadline_bar(task, app_mode)
     if c2.button("⬅️ Back to Inbox", use_container_width=True, key="rec_back_btn"):
         st.session_state.update({
             "active_task": None, "source_file_id": None,
@@ -2268,7 +2409,9 @@ def flush_and_save_draft():
 
 glossary_pairs = fetch_glossary_pairs()
 c1, c2 = st.columns([3.5, 2.5])
-c1.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
+with c1:
+    st.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
+    render_workspace_deadline_bar(task, app_mode)
 with c2:
     b_col, s_col, g_col = st.columns([1, 1.1, 1.3])
     if b_col.button("⬅️ Back", use_container_width=True, key="ws_back_btn"):
