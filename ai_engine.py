@@ -48,7 +48,7 @@ EXCLUDED_MODEL_TAGS = (
     "learnlm", "computer-use", "deep-research",
 )
 
-# Full Flash models prioritized above Flash-Lite for sharper Arabic idiom & context accuracy
+# Bulk pipeline: full Flash prioritized above Flash-Lite (Pro excluded to preserve bulk quota)
 PREFERRED_LIVE_ORDER = (
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -65,6 +65,26 @@ FALLBACK_MODELS_DEFAULT = [
     "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
+]
+
+# Admin-only translator: Pro models prioritized first, then full Flash, then Flash-Lite
+PREFERRED_ADMIN_LIVE_ORDER = (
+    "gemini-3.8-pro",
+    "gemini-3.5-pro",
+    "gemini-2.5-pro",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-2.0-flash",
+)
+
+FALLBACK_ADMIN_MODELS_DEFAULT = [
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 VALID_REVIEW_STATUSES = {"perfect", "minor_edits", "major_rewrite"}
@@ -139,7 +159,16 @@ YOUR AUDIT CHECKLIST FOR EVERY SEGMENT:
 4. Strict Glossary Audit: Verify every term in <glossary> uses the exact official Arabic equivalent.
 5. Discipline Against Over-Editing: Do NOT summarize, omit concrete details, or add moralizing commentary. If a Pass 1 sentence is already accurate and natural, preserve it.
 
-In 'audit_notes', briefly note any defect found (or 'OK' if none), then output the finalized text in 'polished_arabic'."""
+In 'audit_notes', briefly note any defect found in Arabic (or 'ممتازة دون تعديل' if none), then output the finalized text in 'polished_arabic'."""
+
+ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION = """You are a master Arabic literary editor performing a final publication-grade polish on an already accurate Arabic translation.
+
+YOUR GOALS:
+1. Elevate prose rhythm, cohesive Arabic connectors (الروابط العربية الأصيلة), and emotional resonance so the text reads as if originally written in warm, lucid Arabic.
+2. Preserve 100% of factual details, negations, numbers, speaker gender, and every exact term in <glossary> without summarizing or adding moralistic commentary.
+3. Avoid archaic or stiff wording (بلا تقعر أو تكلف). Keep the authentic fellowship spirit intact.
+
+In 'audit_notes', summarize the stylistic refinements made in Arabic, then output the publication-ready Arabic in 'polished_arabic'."""
 
 REVIEWER_SYSTEM_INSTRUCTION = """You are a senior bilingual literary editor and 12-Step recovery literature specialist reviewing human or AI Arabic translations.
 
@@ -183,14 +212,14 @@ class LeanTranslationBatchResult(BaseModel):
 
 class PolishSingleResult(BaseModel):
     audit_notes: str = Field(
-        description="Brief list of fixed issues (idioms, gender, omissions, glossary) or 'OK'"
+        description="Brief Arabic list of fixed issues (idioms, gender, omissions, glossary) or 'ممتازة دون تعديل'"
     )
     polished_arabic: str = Field(description="The final polished Arabic translation")
 
 class PolishBatchItem(BaseModel):
     id: int
     audit_notes: str = Field(
-        description="Brief list of fixed issues (idioms, gender, omissions, glossary) or 'OK'"
+        description="Brief Arabic list of fixed issues (idioms, gender, omissions, glossary) or 'ممتازة دون تعديل'"
     )
     polished_arabic: str = Field(description="The final polished Arabic translation")
 
@@ -264,6 +293,17 @@ def _is_eligible_text_model(name: str) -> bool:
         return False
     return ("flash" in low) or ("hydrogen" in low)
 
+def _is_eligible_admin_text_model(name: str) -> bool:
+    """Allows Pro models in addition to Flash/Hydrogen exclusively for Admin-only translator."""
+    low = name.lower()
+    if not low.startswith("gemini-"):
+        return False
+    if any(tag in low for tag in EXCLUDED_MODEL_TAGS):
+        return False
+    if "neon" in low or "carbon" in low or "ultra" in low:
+        return False
+    return ("pro" in low) or ("flash" in low) or ("hydrogen" in low)
+
 @st.cache_resource(ttl=3600)
 def _discover_live_models_cached():
     secret_model = str(st.secrets.get("ACTIVE_MODEL", "")).strip()
@@ -292,12 +332,7 @@ def _discover_live_models_cached():
         if pref in discovered_set and pref not in ordered:
             ordered.append(pref)
 
-    # Sort remaining discovered models: non-lite before lite, newer version first
-    remaining = sorted(
-        [m for m in discovered_set if m not in ordered],
-        key=lambda x: ("lite" in x.lower(), x),
-        reverse=False,
-    )
+    remaining = [m for m in discovered_set if m not in ordered]
     non_lite = sorted([m for m in remaining if "lite" not in m.lower()], reverse=True)
     lite_only = sorted([m for m in remaining if "lite" in m.lower()], reverse=True)
     ordered.extend(non_lite + lite_only)
@@ -307,10 +342,54 @@ def _discover_live_models_cached():
 
     return ordered
 
+@st.cache_resource(ttl=3600)
+def _discover_admin_live_models_cached():
+    admin_secret_model = str(st.secrets.get("ADMIN_ACTIVE_MODEL", "")).strip()
+    discovered = []
+    keys = get_api_key_list()
+
+    if GENAI_AVAILABLE and keys:
+        try:
+            client = _make_client(keys[0])
+            for m in client.models.list():
+                clean_name = (getattr(m, "name", "") or "").replace("models/", "").strip()
+                supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+                if supported and not any("generateContent" in str(a) for a in supported):
+                    continue
+                if clean_name and _is_eligible_admin_text_model(clean_name):
+                    discovered.append(clean_name)
+        except Exception:
+            pass
+
+    ordered = []
+    if admin_secret_model and admin_secret_model not in ordered:
+        ordered.append(admin_secret_model)
+
+    discovered_set = set(discovered)
+    for pref in PREFERRED_ADMIN_LIVE_ORDER:
+        if pref in discovered_set and pref not in ordered:
+            ordered.append(pref)
+
+    remaining = [m for m in discovered_set if m not in ordered]
+    pro_models = sorted([m for m in remaining if "pro" in m.lower()], reverse=True)
+    flash_full = sorted([m for m in remaining if "pro" not in m.lower() and "lite" not in m.lower()], reverse=True)
+    flash_lite = sorted([m for m in remaining if "lite" in m.lower()], reverse=True)
+    ordered.extend(pro_models + flash_full + flash_lite)
+
+    if not ordered:
+        ordered = list(FALLBACK_ADMIN_MODELS_DEFAULT)
+
+    return ordered
+
 def get_filtered_live_models(force_refresh: bool = False):
     if force_refresh:
         _discover_live_models_cached.clear()
     return list(_discover_live_models_cached())
+
+def get_admin_best_models(force_refresh: bool = False):
+    if force_refresh:
+        _discover_admin_live_models_cached.clear()
+    return list(_discover_admin_live_models_cached())
 
 # ==========================================
 # 5. MICRO-GLOSSARY, QUALITY GUARDS & ALIGNMENT
@@ -424,7 +503,7 @@ def _has_english_leakage(english_text: str, arabic_text: str) -> bool:
     return any(len(re.sub(r"\s+", "", r)) >= 12 for r in runs)
 
 def _pass2_over_condensed(english_text: str, pass1_ar: str, pass2_ar: str) -> bool:
-    """Protects against Pass 2 accidentally shrinking a solid Pass 1 draft."""
+    """Protects against Pass 2/3 accidentally shrinking a solid draft."""
     en_words = len(re.findall(r"[a-zA-Z]+", english_text or ""))
     if en_words < 25:
         return False
@@ -693,6 +772,7 @@ def _polish_single_with_ai(
     error_sink=None,
     article_brief: str = "",
     prev_context: str = "",
+    system_instruction_override: str = None,
 ):
     models = models or get_filtered_live_models()
     active_key = api_key or _get_next_api_key_threadsafe()
@@ -709,7 +789,7 @@ def _polish_single_with_ai(
 {micro_glossary}
 </glossary>
 
-Audit and polish this Pass 1 Arabic translation against its English source:
+Audit and polish this Arabic translation against its English source:
 
 <english_source>
 {english}
@@ -719,6 +799,7 @@ Audit and polish this Pass 1 Arabic translation against its English source:
 {draft_arabic}
 </pass1_arabic_draft>"""
 
+    sys_inst = system_instruction_override or AUTO_POLISH_SYSTEM_INSTRUCTION
     for model_name in models:
         for attempt in range(MAX_SINGLE_RETRIES):
             try:
@@ -727,7 +808,7 @@ Audit and polish this Pass 1 Arabic translation against its English source:
                     prompt,
                     PolishSingleResult,
                     api_key=active_key,
-                    system_instruction=AUTO_POLISH_SYSTEM_INSTRUCTION,
+                    system_instruction=sys_inst,
                     temperature=0.1,
                 )
                 pol_out = str(parsed.get("polished_arabic", "")).strip()
@@ -748,7 +829,7 @@ Audit and polish this Pass 1 Arabic translation against its English source:
     return {"polished_arabic": draft_arabic, "audit_notes": "", "model_used": ""}
 
 def _safe_select_polished(english_text: str, pass1_ar: str, pass2_ar: str, glossary_pairs) -> str:
-    """Accepts Pass 2 only if it does not truncate, leak English, or drop glossary terms Pass 1 got right."""
+    """Accepts Pass 2/3 only if it does not truncate, leak English, or drop glossary terms Pass 1 got right."""
     p1 = (pass1_ar or "").strip()
     p2 = (pass2_ar or "").strip()
     if not p2:
@@ -811,6 +892,7 @@ Translate the following English paragraph completely into natural Arabic:
 
     ar_out = ""
     used_model = ""
+    audit_notes = ""
     for model_name in models:
         for attempt in range(MAX_SINGLE_RETRIES):
             try:
@@ -839,7 +921,7 @@ Translate the following English paragraph completely into natural Arabic:
             break
 
     if not ar_out:
-        return {"arabic_translation": "", "glossary_notes": "⚠ Error", "model_used": ""}
+        return {"arabic_translation": "", "glossary_notes": "⚠ Error", "model_used": "", "audit_notes": ""}
 
     if auto_polish and not repair_issues:
         pol = _polish_single_with_ai(
@@ -852,7 +934,10 @@ Translate the following English paragraph completely into natural Arabic:
             article_brief=article_brief,
             prev_context=prev_context,
         )
-        ar_out = _safe_select_polished(english, ar_out, pol.get("polished_arabic", ""), glossary_pairs)
+        selected = _safe_select_polished(english, ar_out, pol.get("polished_arabic", ""), glossary_pairs)
+        if selected != ar_out or pol.get("audit_notes"):
+            audit_notes = pol.get("audit_notes", "")
+        ar_out = selected
         if pol.get("model_used"):
             used_model = pol["model_used"]
 
@@ -882,7 +967,12 @@ Translate the following English paragraph completely into natural Arabic:
                     if repaired.get("model_used"):
                         used_model = repaired["model_used"]
 
-    return {"arabic_translation": ar_out, "glossary_notes": local_notes, "model_used": used_model}
+    return {
+        "arabic_translation": ar_out,
+        "glossary_notes": local_notes,
+        "model_used": used_model,
+        "audit_notes": audit_notes,
+    }
 
 def polish_batch_with_fallback(
     batch_pairs,
@@ -892,13 +982,20 @@ def polish_batch_with_fallback(
     error_sink=None,
     article_brief: str = "",
     prev_context: str = "",
+    system_instruction_override: str = None,
 ):
-    """Pass 2 batch Auto-Polish with strict fallback to Pass 1 drafts on any failure or regression."""
+    """Pass 2 (or Pass 3) batch Polish with strict fallback to input drafts on any failure or regression."""
     models = models or get_filtered_live_models()
     active_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not active_key or not batch_pairs:
         return [
-            {"id": int(s.get("id", 0)), "arabic_translation": s.get("arabic_translation", ""), "model_used": s.get("model_used", "")}
+            {
+                "id": int(s.get("id", 0)),
+                "arabic_translation": s.get("arabic_translation", ""),
+                "glossary_notes": compute_local_glossary_notes(s.get("english", ""), glossary_pairs),
+                "model_used": s.get("model_used", ""),
+                "audit_notes": "",
+            }
             for s in batch_pairs
         ]
 
@@ -929,7 +1026,9 @@ Audit and polish every segment below. Return one item per segment ID.
 {payload_blocks}
 </segments>"""
 
+    sys_inst = system_instruction_override or AUTO_POLISH_SYSTEM_INSTRUCTION
     by_id = {}
+    notes_by_id = {}
     used_model = ""
     for model_name in models:
         for attempt in range(MAX_BATCH_RETRIES):
@@ -939,7 +1038,7 @@ Audit and polish every segment below. Return one item per segment ID.
                     prompt,
                     PolishBatchResult,
                     api_key=active_key,
-                    system_instruction=AUTO_POLISH_SYSTEM_INSTRUCTION,
+                    system_instruction=sys_inst,
                     temperature=0.1,
                 )
                 for item in parsed.get("items", []):
@@ -952,6 +1051,7 @@ Audit and polish every segment below. Return one item per segment ID.
                     pol_val = str(item.get("polished_arabic", "")).strip()
                     if pol_val:
                         by_id[item_id] = pol_val
+                        notes_by_id[item_id] = str(item.get("audit_notes", "")).strip()
                 if len(by_id) == len(batch_pairs):
                     used_model = model_name
                     break
@@ -1009,6 +1109,7 @@ Audit and polish every segment below. Return one item per segment ID.
             "arabic_translation": final_ar,
             "glossary_notes": local_notes,
             "model_used": seg_model,
+            "audit_notes": notes_by_id.get(seg_id, ""),
         })
     return results
 
@@ -1344,7 +1445,6 @@ Review every segment pair inside <segments>. Return one item per segment ID.
             if status == "perfect" and orig_ar.strip():
                 suggested = orig_ar.strip()
 
-            # Guard against Reviewer AI accidentally truncating or leaking English
             bad_suggestion = (
                 not suggested
                 or _looks_truncated(eng_text, suggested)
@@ -1361,7 +1461,6 @@ Review every segment pair inside <segments>. Return one item per segment ID.
                 })
                 continue
 
-        # Fallback to single-segment review if missing or flagged by guard
         res = review_with_ai(
             eng_text,
             orig_ar,
@@ -1393,18 +1492,21 @@ def run_translator_ai_pipeline(
     on_batch_done=None,
     error_sink=None,
     auto_polish: bool = True,
+    manual_brief_override: str = "",
+    skip_drive_import: bool = False,
 ):
     """
     Returns (processed_segments, model_used).
     Runs automated 2-Pass translation (Stage 0 Article Brief -> Pass 1 Draft -> Pass 2 Auto-Polish + Quality Guards)
     by default while preserving full backward compatibility with app.py.
     """
-    has_arabic_in_drive = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
-    if has_arabic_in_drive:
-        imported = import_existing_drive_translation(paras, glossary_pairs)
-        if on_batch_done:
-            on_batch_done(1, 1, "Imported from Drive")
-        return imported, "Imported from Drive"
+    if not skip_drive_import:
+        has_arabic_in_drive = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+        if has_arabic_in_drive:
+            imported = import_existing_drive_translation(paras, glossary_pairs)
+            if on_batch_done:
+                on_batch_done(1, 1, "Imported from Drive")
+            return imported, "Imported from Drive"
 
     models = models or get_filtered_live_models()
     indexed_paras = [{"id": idx + 1, "text": p.get("text", "")} for idx, p in enumerate(paras)]
@@ -1418,13 +1520,17 @@ def run_translator_ai_pipeline(
         _record_error("No Gemini API keys configured.", error_sink)
         return [], ""
 
-    # Stage 0: Extract article-level continuity brief (gender, perspective, tone, key entities)
-    article_brief = extract_article_brief(
+    # Stage 0: Extract article-level continuity brief and merge any manual Admin overrides
+    auto_brief = extract_article_brief(
         [p["text"] for p in indexed_paras],
         models=models,
         api_key=keys[0],
         error_sink=error_sink,
     )
+    if manual_brief_override and auto_brief:
+        article_brief = f"MANDATORY ADMIN DIRECTIVES (HIGHEST PRIORITY):\n{manual_brief_override}\n\nAUTO-DETECTED CONTEXT:\n{auto_brief}"
+    else:
+        article_brief = manual_brief_override or auto_brief
 
     total_batches = len(batches)
     total_steps = total_batches * (2 if auto_polish else 1)
@@ -1490,6 +1596,7 @@ def run_translator_ai_pipeline(
                 "glossary_notes": p_res.get("glossary_notes", seg.get("glossary_notes", "")),
                 "user_arabic": ar_txt,
                 "is_approved": False,
+                "audit_notes": p_res.get("audit_notes", ""),
             })
         return out, used_m
 
@@ -1499,17 +1606,19 @@ def run_translator_ai_pipeline(
             if not chunk:
                 continue
             for seg in chunk:
-                cleaned.append({
+                item = {
                     "id": seg["id"],
                     "english": seg["english"],
                     "arabic_translation": seg["arabic_translation"],
                     "glossary_notes": seg["glossary_notes"],
                     "user_arabic": seg["user_arabic"],
                     "is_approved": seg["is_approved"],
-                })
+                }
+                if seg.get("audit_notes"):
+                    item["audit_notes"] = seg["audit_notes"]
+                cleaned.append(item)
         return cleaned
 
-    # Sequential mode (pinned key, single key, or single batch)
     if pinned_api_key or len(keys) == 1 or total_batches == 1:
         use_key = keys[0]
         pass1_chunks = [None] * total_batches
@@ -1543,7 +1652,6 @@ def run_translator_ai_pipeline(
 
         return _strip_internal_fields(final_chunks), model_used
 
-    # Parallel multi-key mode (all on_batch_done updates stay strictly on main thread)
     key_pool = queue.Queue()
     for k in keys:
         key_pool.put(k)
@@ -1870,6 +1978,246 @@ def retry_incomplete_segments(
         if on_step_done:
             on_step_done(step + 1, total_missing, used_m)
     return segments
+
+# ==========================================
+# 10. ADMIN-ONLY BEST-QUALITY AD-HOC TRANSLATOR
+# ==========================================
+def _build_admin_manual_brief(narrator_gender: str, tone_preset: str, context_hint: str) -> str:
+    gender_map = {
+        "male": "Male speaker (مذكر — use masculine Arabic verbs, adjectives, and pronouns for the narrator).",
+        "female": "Female speaker (مؤنث — use feminine Arabic verbs, adjectives, and pronouns for the narrator).",
+        "plural": "Plural group voice (جمع / نحن — use plural first-person Arabic forms).",
+        "neutral": "Impersonal / Neutral voice (محايد / غير شخصي).",
+    }
+    lines = []
+    g_key = str(narrator_gender or "auto").strip().lower()
+    if g_key in gender_map:
+        lines.append(f"- Narrator Gender: {gender_map[g_key]}")
+    if tone_preset and str(tone_preset).strip():
+        lines.append(f"- Target Style & Tone: {str(tone_preset).strip()}")
+    if context_hint and str(context_hint).strip():
+        lines.append(f"- Specific Context Note: {str(context_hint).strip()}")
+    return "\n".join(lines)
+
+def translate_admin_adhoc_text(
+    source_text: str,
+    glossary_pairs=None,
+    narrator_gender: str = "auto",
+    tone_preset: str = "12-Step Personal Story (humble, warm, authentic fellowship tone)",
+    context_hint: str = "",
+    use_pro_models: bool = True,
+    auto_polish: bool = True,
+    on_batch_done=None,
+):
+    """
+    Admin-only highest-accuracy translator for any pasted paragraph or full English article.
+    Completely decoupled from Google Drive/Sheets. Uses Pro -> Full Flash fallback + 2-Pass + Quality Guards.
+    """
+    raw = (source_text or "").strip()
+    if not raw:
+        return {"ok": False, "error": "الرجاء لصق فقرة أو مقال باللغة الإنجليزية أولاً."}
+
+    keys = get_api_key_list()
+    if not keys:
+        return {"ok": False, "error": "لا توجد مفاتيح GEMINI_API_KEYS في Streamlit Secrets."}
+
+    active_glossary = glossary_pairs or []
+    models = get_admin_best_models() if use_pro_models else get_filtered_live_models()
+    manual_brief = _build_admin_manual_brief(narrator_gender, tone_preset, context_hint)
+    paras = [p.strip() for p in re.split(r"\r?\n+", raw) if p.strip()]
+    errs = []
+    t0 = time.time()
+
+    # Single-paragraph fast & ultra-accurate path
+    if len(paras) == 1:
+        eng = paras[0]
+        res = translate_with_ai(
+            eng,
+            active_glossary,
+            models=models,
+            api_key=_get_next_api_key_threadsafe(keys),
+            error_sink=errs,
+            article_brief=manual_brief,
+            auto_polish=auto_polish,
+        )
+        if on_batch_done:
+            on_batch_done(1, 1, res.get("model_used", ""))
+        ar_txt = res.get("arabic_translation", "").strip()
+        elapsed = round(time.time() - t0, 2)
+        if not ar_txt:
+            return {"ok": False, "error": errs[-1] if errs else "تعذر الحصول على ترجمة عربية من النموذج."}
+        return {
+            "ok": True,
+            "arabic_text": ar_txt,
+            "segments": [
+                {
+                    "id": 1,
+                    "english": eng,
+                    "arabic": ar_txt,
+                    "glossary_notes": res.get("glossary_notes", "None"),
+                    "audit_notes": res.get("audit_notes", ""),
+                }
+            ],
+            "model_used": res.get("model_used", "unknown"),
+            "elapsed": elapsed,
+            "matched_glossary": res.get("glossary_notes", "None"),
+            "audit_notes": res.get("audit_notes", ""),
+            "manual_brief": manual_brief,
+        }
+
+    # Multi-paragraph full-article path (preserves paragraph alignment + cross-batch continuity)
+    para_objs = [{"text": p} for p in paras]
+    segments, model_used = run_translator_ai_pipeline(
+        para_objs,
+        active_glossary,
+        models=models,
+        api_keys=keys,
+        on_batch_done=on_batch_done,
+        error_sink=errs,
+        auto_polish=auto_polish,
+        manual_brief_override=manual_brief,
+        skip_drive_import=True,
+    )
+    elapsed = round(time.time() - t0, 2)
+    if not segments or not any(str(s.get("arabic_translation", "")).strip() for s in segments):
+        return {"ok": False, "error": errs[-1] if errs else "تعذر إكمال ترجمة المقال."}
+
+    formatted_segments = [
+        {
+            "id": s.get("id", idx + 1),
+            "english": s.get("english", ""),
+            "arabic": s.get("arabic_translation", ""),
+            "glossary_notes": s.get("glossary_notes", "None"),
+            "audit_notes": s.get("audit_notes", ""),
+        }
+        for idx, s in enumerate(segments)
+    ]
+    full_arabic = "\n\n".join(s["arabic"] for s in formatted_segments if s["arabic"].strip())
+    all_glossary = compute_local_glossary_notes(raw, active_glossary)
+    return {
+        "ok": True,
+        "arabic_text": full_arabic,
+        "segments": formatted_segments,
+        "model_used": model_used or "unknown",
+        "elapsed": elapsed,
+        "matched_glossary": all_glossary,
+        "audit_notes": "",
+        "manual_brief": manual_brief,
+    }
+
+def deep_polish_admin_segments(
+    segments,
+    glossary_pairs=None,
+    manual_brief: str = "",
+    use_pro_models: bool = True,
+    on_batch_done=None,
+):
+    """Optional Pass 3 Literary Deep-Polish on an existing Admin Translator output."""
+    if not segments:
+        return {"ok": False, "error": "لا توجد ترجمة حالية لتعميق صياغتها."}
+    keys = get_api_key_list()
+    if not keys:
+        return {"ok": False, "error": "لا توجد مفاتيح GEMINI_API_KEYS في Streamlit Secrets."}
+
+    active_glossary = glossary_pairs or []
+    models = get_admin_best_models() if use_pro_models else get_filtered_live_models()
+    errs = []
+    t0 = time.time()
+
+    if len(segments) == 1:
+        seg = segments[0]
+        pol = _polish_single_with_ai(
+            seg.get("english", ""),
+            seg.get("arabic", ""),
+            active_glossary,
+            models=models,
+            api_key=_get_next_api_key_threadsafe(keys),
+            error_sink=errs,
+            article_brief=manual_brief,
+            system_instruction_override=ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION,
+        )
+        if on_batch_done:
+            on_batch_done(1, 1, pol.get("model_used", ""))
+        final_ar = _safe_select_polished(
+            seg.get("english", ""),
+            seg.get("arabic", ""),
+            pol.get("polished_arabic", ""),
+            active_glossary,
+        )
+        updated = [{
+            "id": 1,
+            "english": seg.get("english", ""),
+            "arabic": final_ar,
+            "glossary_notes": seg.get("glossary_notes", "None"),
+            "audit_notes": pol.get("audit_notes", ""),
+        }]
+        return {
+            "ok": True,
+            "arabic_text": final_ar,
+            "segments": updated,
+            "model_used": pol.get("model_used", "unknown"),
+            "elapsed": round(time.time() - t0, 2),
+            "matched_glossary": seg.get("glossary_notes", "None"),
+            "audit_notes": pol.get("audit_notes", ""),
+            "manual_brief": manual_brief,
+        }
+
+    pair_items = [
+        {
+            "id": int(s.get("id", idx + 1)),
+            "english": s.get("english", ""),
+            "arabic_translation": s.get("arabic", ""),
+            "model_used": "",
+        }
+        for idx, s in enumerate(segments)
+    ]
+    batches = build_word_budget_batches(pair_items, lambda x: x["english"], TARGET_TRANS_WORDS, MAX_TRANS_PARAS)
+    updated_segments = []
+    used_model = ""
+    for b_idx, batch in enumerate(batches):
+        prev_ar_tail = ""
+        if updated_segments:
+            prev_ar_tail = _extract_tail_context(updated_segments[-1].get("arabic", ""))
+        prev_ctx = _build_batch_read_only_context(
+            batches, b_idx, lambda x: x["english"], prev_arabic_tail=prev_ar_tail
+        )
+        pol_res = polish_batch_with_fallback(
+            batch,
+            active_glossary,
+            models=models,
+            api_key=_get_next_api_key_threadsafe(keys),
+            error_sink=errs,
+            article_brief=manual_brief,
+            prev_context=prev_ctx,
+            system_instruction_override=ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION,
+        )
+        pol_by_id = {int(r["id"]): r for r in pol_res}
+        for item in batch:
+            pr = pol_by_id.get(item["id"], {})
+            if pr.get("model_used"):
+                used_model = pr["model_used"]
+            updated_segments.append({
+                "id": item["id"],
+                "english": item["english"],
+                "arabic": pr.get("arabic_translation", "") or item["arabic_translation"],
+                "glossary_notes": pr.get("glossary_notes", "None"),
+                "audit_notes": pr.get("audit_notes", ""),
+            })
+        if on_batch_done:
+            on_batch_done(b_idx + 1, len(batches), used_model)
+
+    full_arabic = "\n\n".join(s["arabic"] for s in updated_segments if s["arabic"].strip())
+    all_glossary = compute_local_glossary_notes("\n".join(s["english"] for s in updated_segments), active_glossary)
+    return {
+        "ok": True,
+        "arabic_text": full_arabic,
+        "segments": updated_segments,
+        "model_used": used_model or "unknown",
+        "elapsed": round(time.time() - t0, 2),
+        "matched_glossary": all_glossary,
+        "audit_notes": "",
+        "manual_brief": manual_brief,
+    }
 
 def test_ai_engine_sample(sample_en: str, glossary_pairs):
     """Diagnostics helper used in System Tools to verify keys, live models, and 2-Pass latency."""
