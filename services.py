@@ -3,6 +3,7 @@ from datetime import datetime
 import difflib
 from email.message import EmailMessage
 import gc
+import html as html_lib
 import json
 import os
 import re
@@ -55,8 +56,30 @@ ADMIN_STAGES = [
     STATUS_SUBMITTED,
 ]
 
+VALID_DOC_PROFILES = {"auto", "typical", "special"}
+VALID_TABLE_OUTPUTS = {"native_table", "bullets"}
+DEFAULT_FORMAT_PREFS = {"doc_profile": "auto", "table_output": "native_table"}
+
+_NUMBERED_GLYPH_TYPES = {
+    "DECIMAL",
+    "ZERO_DECIMAL",
+    "UPPER_ALPHA",
+    "ALPHA",
+    "UPPER_ROMAN",
+    "ROMAN",
+}
+
+_HEADING_STYLE_MAP = {
+    "title": "TITLE",
+    "heading_1": "HEADING_1",
+    "heading_2": "HEADING_2",
+    "heading_3": "HEADING_3",
+}
+
 _THREAD_LOCAL = threading.local()
 _EMAIL_REGEX = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+_MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+
 
 # ==========================================
 # 2. THREAD-SAFE GOOGLE API CLIENTS & CACHE CONTROL
@@ -73,6 +96,7 @@ def _get_credentials():
         ],
     )
 
+
 def _build_fresh_google_services():
     credentials = _get_credentials()
     return (
@@ -81,10 +105,12 @@ def _build_fresh_google_services():
         build("sheets", "v4", credentials=credentials, cache_discovery=False),
     )
 
+
 def _reset_thread_google_services():
     for attr in ("docs_svc", "drive_svc", "sheets_svc"):
         if hasattr(_THREAD_LOCAL, attr):
             delattr(_THREAD_LOCAL, attr)
+
 
 def get_google_services():
     """Returns per-thread Google API clients to eliminate httplib2 socket collisions across concurrent users."""
@@ -103,8 +129,10 @@ def get_google_services():
             pass
         return None, None, None
 
+
 def clear_all_caches():
     st.cache_data.clear()
+
 
 # ==========================================
 # 3. DATE, PHASE, URL & DIFF UTILITIES
@@ -116,7 +144,6 @@ def parse_sheet_date(d_str):
     if not s:
         return None
 
-    # 1. Full-year and 2-digit-year formats (unambiguous first)
     full_formats = (
         "%Y-%m-%d",
         "%Y/%m/%d",
@@ -143,8 +170,6 @@ def parse_sheet_date(d_str):
         except Exception:
             continue
 
-    # 2. Legacy yearless formats (e.g., "Jan 05", "5-Jan", "Jan-05")
-    # Pick the valid date across (year-1, year, year+1) closest to today.
     today = datetime.today().date()
     yearless_formats = (
         "%b %d %Y",
@@ -168,6 +193,7 @@ def parse_sheet_date(d_str):
 
     return None
 
+
 def get_phase_from_status(status):
     if status in [STATUS_TRANS_ASSIGNED, STATUS_TRANS_STARTED]:
         return "Translation"
@@ -176,6 +202,7 @@ def get_phase_from_status(status):
     if status in [STATUS_REC_PENDING, STATUS_REC_ASSIGNED, STATUS_REC_STARTED]:
         return "Recording"
     return None
+
 
 def is_task_overdue(task):
     phase = get_phase_from_status(task.get("status", ""))
@@ -190,6 +217,7 @@ def is_task_overdue(task):
     due_date = parse_sheet_date(due_str)
     return bool(due_date and due_date < datetime.today().date())
 
+
 def extract_id_from_url(url):
     if not url:
         return None
@@ -199,37 +227,67 @@ def extract_id_from_url(url):
             return match.group(1)
     return None
 
+
 def generate_html_diff(original, suggested):
-    if not original or original.startswith("[MISSING"):
+    orig_s = str(original or "")
+    sugg_s = str(suggested or "")
+    if not orig_s or orig_s.startswith("[MISSING"):
         return (
             "<div dir='rtl' style='text-align: right; color: #0369a1; background-color: #e0f2fe; "
             "padding: 10px; border-radius: 5px; font-family: \"Cairo\";'>✨ Initial AI Draft</div>"
         )
-    if original.strip() == suggested.strip():
+    if orig_s.strip() == sugg_s.strip():
         return (
             "<div dir='rtl' style='text-align: right; color: #155724; background-color: #d4edda; "
             "padding: 10px; border-radius: 5px; font-family: \"Cairo\";'>✨ Perfect Match — No Edits Needed</div>"
         )
-    diff = difflib.ndiff(original.split(), suggested.split())
+    diff = difflib.ndiff(orig_s.split(), sugg_s.split())
     html = [
         "<div dir='rtl' style='font-family: \"Cairo\", sans-serif; font-size: 18px; line-height: 2; "
         "text-align: right; background-color: #f8f9fa; padding: 15px; border-radius: 8px; border: 1px solid #e9ecef;'>"
     ]
     for word in diff:
+        token = html_lib.escape(word[2:])
         if word.startswith("- "):
             html.append(
                 f"<span style='background-color: #ffcdd2; color: #b71c1c; text-decoration: line-through; "
-                f"padding: 2px; border-radius: 4px;'>{word[2:]}</span>"
+                f"padding: 2px; border-radius: 4px;'>{token}</span>"
             )
         elif word.startswith("+ "):
             html.append(
                 f"<span style='background-color: #c8e6c9; color: #1b5e20; font-weight: bold; "
-                f"padding: 2px; border-radius: 4px;'>{word[2:]}</span>"
+                f"padding: 2px; border-radius: 4px;'>{token}</span>"
             )
         elif word.startswith("  "):
-            html.append(f"<span style='color: #212529;'>{word[2:]}</span>")
+            html.append(f"<span style='color: #212529;'>{token}</span>")
     html.append("</div>")
     return " ".join(html)
+
+
+def generate_cell_html_diff(original, suggested):
+    """Compact inline RTL diff for table cells in Reviewer Mode."""
+    orig_s = str(original or "").strip()
+    sugg_s = str(suggested or "").strip()
+    if orig_s == sugg_s:
+        return ""
+    if not orig_s:
+        return (
+            f"<div class='tbl-cell-diff' dir='rtl'>"
+            f"<span class='tbl-diff-add'>{html_lib.escape(sugg_s)}</span></div>"
+        )
+    diff = difflib.ndiff(orig_s.split(), sugg_s.split())
+    parts = ["<div class='tbl-cell-diff' dir='rtl'>"]
+    for word in diff:
+        token = html_lib.escape(word[2:])
+        if word.startswith("- "):
+            parts.append(f"<span class='tbl-diff-del'>{token}</span>")
+        elif word.startswith("+ "):
+            parts.append(f"<span class='tbl-diff-add'>{token}</span>")
+        elif word.startswith("  "):
+            parts.append(f"<span>{token}</span>")
+    parts.append("</div>")
+    return " ".join(parts)
+
 
 # ==========================================
 # 4. POOLED & VALIDATED SYSTEM EMAILS
@@ -239,9 +297,11 @@ def _is_valid_email(addr: str) -> bool:
         return False
     return bool(_EMAIL_REGEX.match(addr.strip()))
 
+
 def send_system_email(to_email, subject, body):
     sent_cnt, errs = send_bulk_system_emails([{"to": to_email, "subject": subject, "body": body}])
     return sent_cnt > 0, (errs[0] if errs else "")
+
 
 def send_bulk_system_emails(messages):
     """Sends multiple emails over a single pooled SMTP_SSL connection with strict validation and 10s timeout."""
@@ -291,6 +351,7 @@ def send_bulk_system_emails(messages):
 
     return sent_count, errors
 
+
 def send_bcc_broadcast(recipients, subject, body):
     """Validates recipient emails and dispatches a single BCC broadcast with 10s SMTP timeout."""
     smtp_user = str(st.secrets.get("SMTP_EMAIL", "")).strip()
@@ -330,6 +391,7 @@ def send_bcc_broadcast(recipients, subject, body):
     except Exception as e:
         return 0, str(e)
 
+
 def format_cancellation_email(target_email, doc_name, role):
     subject = f"⚪ Task Reassigned: {doc_name}"
     body = (
@@ -338,6 +400,7 @@ def format_cancellation_email(target_email, doc_name, role):
         "Thank you for your continued dedication!"
     )
     return {"to": target_email, "subject": subject, "body": body}
+
 
 def format_role_notification_email(target_email, doc_name, doc_id, role, t_name, r_name, rec_name, due_date=""):
     portal_url = st.secrets.get("PORTAL_URL", "https://your-app-url.streamlit.app")
@@ -361,6 +424,7 @@ The text for '{doc_name}' is ready for your phase: {role}.
 - View the Original Google Doc: https://docs.google.com/document/d/{doc_id}/edit
 """
     return {"to": target_email, "subject": subject, "body": body}
+
 
 def transition_task_and_notify(
     task,
@@ -454,6 +518,7 @@ def transition_task_and_notify(
 
     return 0, new_s
 
+
 # ==========================================
 # 5. GOOGLE SHEETS DATA ACCESS (CACHED READS + LIVE WRITES)
 # ==========================================
@@ -482,6 +547,7 @@ def fetch_volunteers():
         _reset_thread_google_services()
         return {}
 
+
 @st.cache_data(ttl=3600)
 def fetch_glossary_pairs():
     """Returns list of (english_term, arabic_term) sorted longest-first for precise micro-glossary matching."""
@@ -508,6 +574,7 @@ def fetch_glossary_pairs():
     except Exception:
         _reset_thread_google_services()
         return []
+
 
 def _fetch_assignments_live():
     _, _, sheets_svc = get_google_services()
@@ -542,9 +609,11 @@ def _fetch_assignments_live():
         _reset_thread_google_services()
         return []
 
+
 @st.cache_data(ttl=30)
 def fetch_assignments():
     return _fetch_assignments_live()
+
 
 def overwrite_sheet_data(range_name, data_matrix):
     _, _, sheets_svc = get_google_services()
@@ -558,6 +627,7 @@ def overwrite_sheet_data(range_name, data_matrix):
         body={"values": data_matrix},
     ).execute()
     clear_all_caches()
+
 
 def assign_task_to_sheet(
     doc_id,
@@ -578,7 +648,6 @@ def assign_task_to_sheet(
     target_row_idx = None
     existing_audio = ""
 
-    # Prefer exact row_index when provided and still matching doc_id
     if row_index:
         for row in assignments:
             if row.get("row_index") == row_index and row.get("doc_id") == doc_id:
@@ -617,6 +686,7 @@ def assign_task_to_sheet(
         ).execute()
     fetch_assignments.clear()
 
+
 def update_assignment_status(doc_id, new_status):
     _, _, sheets_svc = get_google_services()
     for task in _fetch_assignments_live():
@@ -629,6 +699,7 @@ def update_assignment_status(doc_id, new_status):
             ).execute()
             break
     fetch_assignments.clear()
+
 
 def update_assignment_audio_link(doc_id, link):
     _, _, sheets_svc = get_google_services()
@@ -643,21 +714,65 @@ def update_assignment_audio_link(doc_id, link):
             break
     fetch_assignments.clear()
 
+
 # ==========================================
 # 6. SESSIONS, LOCKS & DRAFT PERSISTENCE
 # ==========================================
+def _cell_complete_local(en_cell, ar_cell) -> bool:
+    en_s = re.sub(r"\s*\r?\n+\s*", " ", str(en_cell or "")).strip()
+    ar_s = re.sub(r"\s*\r?\n+\s*", " ", str(ar_cell or "")).strip()
+    if not en_s or en_s == "[MISSING ENGLISH SOURCE]":
+        return True
+    if re.search(r"[a-zA-Z]", en_s):
+        return bool(re.search(r"[\u0600-\u06FF]", ar_s))
+    return bool(ar_s)
+
+
+def _segment_has_arabic_local(seg) -> bool:
+    if not isinstance(seg, dict):
+        return False
+    if re.search(r"[\u0600-\u06FF]", str(seg.get("user_arabic", ""))):
+        return True
+    if str(seg.get("block_type") or "paragraph").lower() == "table":
+        for row in seg.get("user_table_rows") or []:
+            if isinstance(row, list):
+                for cell in row:
+                    if re.search(r"[\u0600-\u06FF]", str(cell or "")):
+                        return True
+    return False
+
+
 def _is_seg_complete_local(seg):
     if not isinstance(seg, dict):
         return False
+    if seg.get("glossary_notes") == "⚠ Error" or seg.get("reasoning") == "⚠ Error":
+        return False
+
+    btype = str(seg.get("block_type") or "paragraph").strip().lower()
+    if btype == "table":
+        src_rows = seg.get("table_rows") or []
+        ar_rows = seg.get("user_table_rows") or []
+        if src_rows:
+            if not isinstance(ar_rows, list) or len(ar_rows) != len(src_rows):
+                return False
+            for s_row, a_row in zip(src_rows, ar_rows):
+                if not isinstance(s_row, list) or not isinstance(a_row, list) or len(a_row) != len(s_row):
+                    return False
+                for en_c, ar_c in zip(s_row, a_row):
+                    if not _cell_complete_local(en_c, ar_c):
+                        return False
+            return True
+        ar = str(seg.get("user_arabic", "")).strip()
+        return bool(ar and re.search(r"[\u0600-\u06FF]", ar))
+
     ar = str(seg.get("user_arabic", "")).strip()
     if not ar:
-        return False
-    if seg.get("glossary_notes") == "⚠ Error" or seg.get("reasoning") == "⚠ Error":
         return False
     eng = str(seg.get("english", "")).strip()
     if eng and eng != "[MISSING ENGLISH SOURCE]" and re.search(r"[a-zA-Z]", eng):
         return bool(re.search(r"[\u0600-\u06FF]", ar))
     return True
+
 
 def _parse_session_payload(saved_json):
     if not saved_json:
@@ -667,7 +782,11 @@ def _parse_session_payload(saved_json):
     except Exception:
         return "", []
     if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
-        return str(raw.get("mode", "")), raw.get("segments", [])
+        segs = raw.get("segments", [])
+        for s in segs:
+            if isinstance(s, dict) and not s.get("block_type"):
+                s["block_type"] = "paragraph"
+        return str(raw.get("mode", "")), segs
     if isinstance(raw, list):
         inferred_mode = ""
         if raw and isinstance(raw[0], dict):
@@ -675,23 +794,25 @@ def _parse_session_payload(saved_json):
                 inferred_mode = "Reviewer Mode"
             else:
                 inferred_mode = "Translator Mode"
+        for s in raw:
+            if isinstance(s, dict) and not s.get("block_type"):
+                s["block_type"] = "paragraph"
         return inferred_mode, raw
     return "", []
+
 
 def _summarize_segments_local(segments):
     if not segments:
         return "empty", 0, 0
     total = len(segments)
     done = sum(1 for s in segments if _is_seg_complete_local(s))
-    has_any_arabic = any(
-        re.search(r"[\u0600-\u06FF]", str(s.get("user_arabic", "")))
-        for s in segments if isinstance(s, dict)
-    )
+    has_any_arabic = any(_segment_has_arabic_local(s) for s in segments if isinstance(s, dict))
     if done == total and has_any_arabic:
         return "ready", done, total
     if done > 0 and has_any_arabic:
         return "partial", done, total
     return "empty", done, total
+
 
 def _fetch_sessions_map_live():
     _, _, sheets_svc = get_google_services()
@@ -729,9 +850,11 @@ def _fetch_sessions_map_live():
         _reset_thread_google_services()
     return sessions
 
+
 @st.cache_data(ttl=15)
 def fetch_sessions_map():
     return _fetch_sessions_map_live()
+
 
 def is_session_actively_locked(file_id: str, ignore_email: str = ""):
     """Live (uncached) lock check to prevent race conditions before writing."""
@@ -744,6 +867,7 @@ def is_session_actively_locked(file_id: str, ignore_email: str = ""):
     if locked_by and locked_by != ignore_email and (time.time() - ts) < LOCK_TIMEOUT_SECONDS:
         return True, locked_by
     return False, ""
+
 
 def ensure_session_row_for_admin(file_id: str):
     """Locates or creates an unlocked Sessions row for admin pre-warming."""
@@ -769,6 +893,7 @@ def ensure_session_row_for_admin(file_id: str):
         return sessions_after[file_id]["row_index"], ""
     return 2, ""
 
+
 def manage_document_lock(file_id: str, user_email: str, expected_mode: str = ""):
     _, _, sheets_svc = get_google_services()
     try:
@@ -792,8 +917,7 @@ def manage_document_lock(file_id: str, user_email: str, expected_mode: str = "")
                 saved_json = "".join([cell for cell in row[3:] if cell])
                 saved_mode, parsed_draft = _parse_session_payload(saved_json)
                 has_valid_draft = any(
-                    re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", "")))
-                    for item in parsed_draft if isinstance(item, dict)
+                    _segment_has_arabic_local(item) for item in parsed_draft if isinstance(item, dict)
                 )
 
                 if has_valid_draft:
@@ -830,6 +954,7 @@ def manage_document_lock(file_id: str, user_email: str, expected_mode: str = "")
         _reset_thread_google_services()
         return {"status": "clear", "row_index": 2}
 
+
 def acquire_document_lock(file_id: str, user_email: str, row_index: int):
     if not row_index:
         return
@@ -844,6 +969,7 @@ def acquire_document_lock(file_id: str, user_email: str, row_index: int):
         fetch_sessions_map.clear()
     except Exception:
         _reset_thread_google_services()
+
 
 def release_lock_keep_draft(file_id: str, row_index: int):
     """Unlocks a session while preserving the saved JSON draft in columns D:Z."""
@@ -861,6 +987,7 @@ def release_lock_keep_draft(file_id: str, row_index: int):
     except Exception:
         _reset_thread_google_services()
 
+
 def save_draft_to_sheet(file_id, user_email, row_index, processed_data, mode="", keep_unlocked=False):
     if not row_index:
         return False
@@ -868,6 +995,19 @@ def save_draft_to_sheet(file_id, user_email, row_index, processed_data, mode="",
     json_data = json.dumps(payload, ensure_ascii=False)
     chunk_size = 45000
     chunks = [json_data[i : i + chunk_size] for i in range(0, len(json_data), chunk_size)]
+
+    # Explicit 23-cell overflow guard: never silently slice & corrupt JSON on reload
+    if len(chunks) > 23:
+        try:
+            st.toast(
+                "⚠️ تعذّر حفظ المسودة: تجاوز حجم البيانات الحد الأقصى المسموح في Google Sheets (23 خلية). "
+                "تم الإبقاء على آخر مسودة سليمة دون تغيير.",
+                icon="⚠️",
+            )
+        except Exception:
+            pass
+        return False
+
     lock_owner = "" if keep_unlocked else user_email
     lock_ts = "" if keep_unlocked else str(time.time())
     row_data = [file_id, lock_owner, lock_ts] + chunks
@@ -882,7 +1022,7 @@ def save_draft_to_sheet(file_id, user_email, row_index, processed_data, mode="",
                 spreadsheetId=GLOSSARY_SPREADSHEET_ID,
                 range=f"'Sessions'!A{row_index}:Z{row_index}",
                 valueInputOption="USER_ENTERED",
-                body={"values": [row_data[:26]]},
+                body={"values": [row_data]},
             ).execute()
             fetch_sessions_map.clear()
             return True
@@ -898,6 +1038,7 @@ def save_draft_to_sheet(file_id, user_email, row_index, processed_data, mode="",
         pass
     return False
 
+
 def release_document_lock(row_index):
     if not row_index:
         return
@@ -912,6 +1053,7 @@ def release_document_lock(row_index):
         fetch_sessions_map.clear()
     except Exception:
         _reset_thread_google_services()
+
 
 def admin_force_unlock(doc_id):
     _, _, sheets_svc = get_google_services()
@@ -934,6 +1076,7 @@ def admin_force_unlock(doc_id):
     except Exception:
         _reset_thread_google_services()
 
+
 def clear_all_sessions():
     _, _, sheets_svc = get_google_services()
     sheets_svc.spreadsheets().values().clear(
@@ -941,8 +1084,9 @@ def clear_all_sessions():
     ).execute()
     clear_all_caches()
 
+
 # ==========================================
-# 7. GOOGLE DRIVE & DOCS (CACHED LISTING + FIXED-SEPARATOR PUSH)
+# 7. GOOGLE DRIVE, FORMAT PREFS & TYPED BLOCK EXTRACTION
 # ==========================================
 @st.cache_data(ttl=120)
 def list_drive_folders(parent_id=None):
@@ -955,6 +1099,7 @@ def list_drive_folders(parent_id=None):
     res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
     return res.get("files", [])
 
+
 @st.cache_data(ttl=120)
 def list_drive_docs(parent_id):
     _, drive_svc, _ = get_google_services()
@@ -964,38 +1109,322 @@ def list_drive_docs(parent_id):
     res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
     return res.get("files", [])
 
-def _get_main_body_content(document):
+
+@st.cache_data(ttl=120)
+def list_drive_word_files(parent_id):
+    """Detects raw .docx Word files sitting unconverted inside a Google Drive folder."""
+    _, drive_svc, _ = get_google_services()
+    if not drive_svc or not parent_id:
+        return []
+    try:
+        q = (
+            f"'{parent_id}' in parents and "
+            "mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document' "
+            "and trashed=false"
+        )
+        res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
+        return res.get("files", [])
+    except Exception:
+        _reset_thread_google_services()
+        return []
+
+
+@st.cache_data(ttl=120)
+def get_doc_format_prefs(file_id: str) -> dict:
+    """Reads per-document formatting preferences from Drive appProperties safely."""
+    if not file_id:
+        return dict(DEFAULT_FORMAT_PREFS)
+    try:
+        _, drive_svc, _ = get_google_services()
+        if not drive_svc:
+            return dict(DEFAULT_FORMAT_PREFS)
+        meta = drive_svc.files().get(fileId=file_id, fields="appProperties").execute()
+        props = meta.get("appProperties") or {}
+        doc_profile = str(props.get("doc_profile", "auto")).strip().lower()
+        table_output = str(props.get("table_output", "native_table")).strip().lower()
+        return {
+            "doc_profile": doc_profile if doc_profile in VALID_DOC_PROFILES else "auto",
+            "table_output": table_output if table_output in VALID_TABLE_OUTPUTS else "native_table",
+        }
+    except Exception:
+        return dict(DEFAULT_FORMAT_PREFS)
+
+
+def set_doc_format_prefs(file_id: str, doc_profile: str = None, table_output: str = None) -> bool:
+    """Persists per-document formatting preferences in Drive appProperties with safe fallback."""
+    if not file_id:
+        return False
+    updates = {}
+    if doc_profile is not None:
+        dp = str(doc_profile).strip().lower()
+        if dp in VALID_DOC_PROFILES:
+            updates["doc_profile"] = dp
+    if table_output is not None:
+        to = str(table_output).strip().lower()
+        if to in VALID_TABLE_OUTPUTS:
+            updates["table_output"] = to
+    if not updates:
+        return True
+    try:
+        _, drive_svc, _ = get_google_services()
+        if not drive_svc:
+            return False
+        drive_svc.files().update(
+            fileId=file_id,
+            body={"appProperties": updates},
+            fields="id, appProperties",
+        ).execute()
+        get_doc_format_prefs.clear()
+        return True
+    except Exception:
+        return False
+
+
+def analyze_doc_structure(blocks) -> dict:
+    """Counts tables, headings, and list items in a document's extracted block list."""
+    blocks = blocks or []
+    sep_idx = next(
+        (idx for idx, b in enumerate(blocks) if DOC_SEPARATOR in str(b.get("text", ""))),
+        None,
+    )
+    if sep_idx is not None:
+        after_sep = blocks[sep_idx + 1 :]
+        target_blocks = after_sep if after_sep else blocks[:sep_idx]
+    else:
+        target_blocks = blocks
+
+    tables = 0
+    headings = 0
+    bullets = 0
+    numbered = 0
+    paragraphs = 0
+    word_count = 0
+
+    for b in target_blocks:
+        if not isinstance(b, dict):
+            continue
+        bt = str(b.get("block_type") or "paragraph").lower()
+        txt = str(b.get("text") or "")
+        word_count += len(txt.split())
+        if bt == "table":
+            tables += 1
+        elif bt in ("title", "heading_1", "heading_2", "heading_3"):
+            headings += 1
+        elif bt == "bullet":
+            bullets += 1
+        elif bt == "numbered":
+            numbered += 1
+        else:
+            paragraphs += 1
+
+    lists_total = bullets + numbered
+    return {
+        "tables": tables,
+        "headings": headings,
+        "bullets": bullets,
+        "numbered": numbered,
+        "lists": lists_total,
+        "paragraphs": paragraphs,
+        "total_blocks": len(target_blocks),
+        "word_count": word_count,
+        "is_special": bool(tables > 0 or headings > 0 or lists_total > 0),
+    }
+
+
+def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto"):
+    """
+    Applies the Admin's doc_profile preference:
+    - 'auto' / 'special': keeps all structured block types (titles, headings, lists, tables).
+    - 'typical': flattens headings, lists, and tables to plain paragraphs.
+    """
+    if not blocks:
+        return []
+    prof = str(doc_profile or "auto").strip().lower()
+    if prof != "typical":
+        return list(blocks)
+
+    flattened = []
+    for b in blocks:
+        if not isinstance(b, dict):
+            txt = str(b or "").strip()
+            if txt:
+                flattened.append({"text": txt, "start": None, "end": None, "block_type": "paragraph"})
+            continue
+        bt = str(b.get("block_type") or "paragraph").lower()
+        if bt == "table":
+            t_rows = b.get("table_rows") or []
+            if t_rows:
+                for row in t_rows:
+                    row_line = " | ".join(str(c or "").strip() for c in row if str(c or "").strip())
+                    if row_line:
+                        flattened.append({
+                            "text": row_line,
+                            "start": b.get("start"),
+                            "end": b.get("end"),
+                            "block_type": "paragraph",
+                        })
+            elif str(b.get("text", "")).strip():
+                flattened.append({
+                    "text": str(b.get("text", "")).strip(),
+                    "start": b.get("start"),
+                    "end": b.get("end"),
+                    "block_type": "paragraph",
+                })
+        else:
+            flattened.append({
+                "text": str(b.get("text", "")).strip(),
+                "start": b.get("start"),
+                "end": b.get("end"),
+                "block_type": "paragraph",
+            })
+    return flattened
+
+
+def _get_main_tab_doc(document):
     tabs = document.get("tabs", [])
     if tabs:
-        return tabs[0].get("documentTab", {}).get("body", {}).get("content", [])
-    return document.get("body", {}).get("content", [])
+        return tabs[0].get("documentTab", {})
+    return document or {}
 
-def _parse_docs_elements(elements):
-    paras = []
-    for elem in elements:
+
+def _get_main_body_content(document):
+    return _get_main_tab_doc(document).get("body", {}).get("content", [])
+
+
+def _extract_paragraph_text(p_obj: dict) -> str:
+    para_text = ""
+    for run in p_obj.get("elements", []):
+        if "textRun" in run:
+            para_text += run.get("textRun", {}).get("content", "")
+        elif "richLink" in run:
+            para_text += run.get("richLink", {}).get("richLinkProperties", {}).get("title", "")
+        elif "person" in run:
+            para_text += run.get("person", {}).get("personProperties", {}).get("name", "")
+    return para_text.strip()
+
+
+def _detect_list_block_type(bullet_obj: dict, doc_lists: dict) -> str:
+    list_id = str(bullet_obj.get("listId", "") or "")
+    nesting = int(bullet_obj.get("nestingLevel", 0) or 0)
+    list_info = (doc_lists or {}).get(list_id, {})
+    levels = list_info.get("listProperties", {}).get("nestingLevels", [])
+    if levels and nesting < len(levels):
+        lvl = levels[nesting]
+        glyph_type = str(lvl.get("glyphType", "") or "").upper()
+        glyph_format = str(lvl.get("glyphFormat", "") or "")
+        glyph_symbol = str(lvl.get("glyphSymbol", "") or "")
+        if glyph_type in _NUMBERED_GLYPH_TYPES:
+            return "numbered"
+        if "%0" in glyph_format and not glyph_symbol:
+            return "numbered"
+    return "bullet"
+
+
+def _extract_cell_text(cell_content: list) -> str:
+    parts = []
+    for sub in cell_content or []:
+        if "paragraph" in sub:
+            txt = _extract_paragraph_text(sub.get("paragraph", {}))
+            if txt:
+                parts.append(re.sub(r"\s*\r?\n+\s*", " ", txt).strip())
+        elif "table" in sub:
+            for row in sub.get("table", {}).get("tableRows", []):
+                for nested_cell in row.get("tableCells", []):
+                    nt = _extract_cell_text(nested_cell.get("content", []))
+                    if nt:
+                        parts.append(nt)
+    return " ".join(parts).strip()
+
+
+def _parse_docs_elements(elements, doc_lists=None):
+    blocks = []
+    for elem in elements or []:
         if "paragraph" in elem:
-            para_text = ""
-            bullet_prefix = "• " if "bullet" in elem.get("paragraph", {}) else ""
-            for run in elem.get("paragraph", {}).get("elements", []):
-                if "textRun" in run:
-                    para_text += run.get("textRun", {}).get("content", "")
-                elif "richLink" in run:
-                    para_text += run.get("richLink", {}).get("richLinkProperties", {}).get("title", "")
-                elif "person" in run:
-                    para_text += run.get("person", {}).get("personProperties", {}).get("name", "")
+            p_obj = elem.get("paragraph", {})
+            raw_text = _extract_paragraph_text(p_obj)
+            if not bool(re.search(r"[a-zA-Z0-9\u0600-\u06FF\*\-\=]", raw_text)):
+                continue
 
-            clean_text = bullet_prefix + para_text.strip()
-            if bool(re.search(r"[a-zA-Z0-9\u0600-\u06FF\*\-\=]", clean_text)):
-                paras.append({
+            if DOC_SEPARATOR in raw_text:
+                blocks.append({
+                    "text": raw_text,
+                    "start": elem.get("startIndex"),
+                    "end": elem.get("endIndex"),
+                    "block_type": "paragraph",
+                })
+                continue
+
+            named_style = str(
+                p_obj.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
+            ).upper()
+
+            if "bullet" in p_obj:
+                btype = _detect_list_block_type(p_obj.get("bullet", {}), doc_lists)
+                # Strip accidental literal bullet symbol to prevent double bullets on push
+                clean_text = re.sub(r"^[•●◦▪▫]\s*", "", raw_text).strip()
+            elif named_style == "TITLE":
+                btype = "title"
+                clean_text = raw_text
+            elif named_style == "HEADING_1":
+                btype = "heading_1"
+                clean_text = raw_text
+            elif named_style == "HEADING_2":
+                btype = "heading_2"
+                clean_text = raw_text
+            elif named_style in ("HEADING_3", "SUBTITLE"):
+                btype = "heading_3"
+                clean_text = raw_text
+            else:
+                btype = "paragraph"
+                clean_text = raw_text
+
+            if clean_text:
+                blocks.append({
                     "text": clean_text,
                     "start": elem.get("startIndex"),
                     "end": elem.get("endIndex"),
+                    "block_type": btype,
                 })
+
         elif "table" in elem:
-            for row in elem.get("table", {}).get("tableRows", []):
+            tbl = elem.get("table", {})
+            table_rows = []
+            has_merged = False
+            for row in tbl.get("tableRows", []):
+                row_cells = []
                 for cell in row.get("tableCells", []):
-                    paras.extend(_parse_docs_elements(cell.get("content", [])))
-    return paras
+                    c_style = cell.get("tableCellStyle", {})
+                    if int(c_style.get("rowSpan", 1) or 1) > 1 or int(c_style.get("columnSpan", 1) or 1) > 1:
+                        has_merged = True
+                    row_cells.append(_extract_cell_text(cell.get("content", [])))
+                table_rows.append(row_cells)
+
+            # Drop trailing/leading completely empty rows if any while keeping valid table rows
+            non_empty_rows = [r for r in table_rows if any(c.strip() for c in r)]
+            if not non_empty_rows:
+                continue
+
+            col_counts = {len(r) for r in non_empty_rows}
+            if len(col_counts) > 1:
+                has_merged = True
+
+            num_rows = len(non_empty_rows)
+            num_cols = max((len(r) for r in non_empty_rows), default=0)
+            summary_text = "\n".join(" | ".join(r) for r in non_empty_rows).strip()
+
+            if bool(re.search(r"[a-zA-Z0-9\u0600-\u06FF]", summary_text)):
+                blocks.append({
+                    "text": summary_text,
+                    "start": elem.get("startIndex"),
+                    "end": elem.get("endIndex"),
+                    "block_type": "table",
+                    "table_rows": non_empty_rows,
+                    "num_rows": num_rows,
+                    "num_cols": num_cols,
+                    "has_merged_cells": has_merged,
+                })
+    return blocks
+
 
 def extract_text_from_drive(file_id: str, is_retry=False, store_parent=True):
     try:
@@ -1010,88 +1439,601 @@ def extract_text_from_drive(file_id: str, is_retry=False, store_parent=True):
                 document = docs_svc.documents().get(documentId=file_id, includeTabsContent=True).execute()
             except Exception:
                 document = docs_svc.documents().get(documentId=file_id).execute()
-            return _parse_docs_elements(_get_main_body_content(document))
+            tab_doc = _get_main_tab_doc(document)
+            return _parse_docs_elements(
+                tab_doc.get("body", {}).get("content", []),
+                doc_lists=tab_doc.get("lists", {}),
+            )
         return None
-    except Exception as e:
+    except Exception:
         _reset_thread_google_services()
         if not is_retry:
             return extract_text_from_drive(file_id, is_retry=True, store_parent=store_parent)
         return None
 
+
 def verify_drive_has_arabic(file_id: str) -> bool:
-    paras = extract_text_from_drive(file_id, store_parent=False)
-    if not paras:
+    """Verifies Arabic characters across both paragraphs and table cells above DOC_SEPARATOR."""
+    blocks = extract_text_from_drive(file_id, store_parent=False)
+    if not blocks:
         return False
-    return any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+    sep_idx = next(
+        (idx for idx, b in enumerate(blocks) if DOC_SEPARATOR in str(b.get("text", ""))),
+        None,
+    )
+    top_blocks = blocks[:sep_idx] if sep_idx is not None else blocks
+    for b in top_blocks:
+        if re.search(r"[\u0600-\u06FF]", str(b.get("text", ""))):
+            return True
+        if b.get("block_type") == "table":
+            for row in b.get("table_rows") or []:
+                for cell in row:
+                    if re.search(r"[\u0600-\u06FF]", str(cell or "")):
+                        return True
+    return False
 
-def push_to_drive_clean(file_id: str, finalized_paragraphs):
-    """Fixed-separator clean push: replaces content above separator atomically."""
-    cleaned_paras = []
+
+# ==========================================
+# 8. NATIVE RTL GOOGLE DOCS REBUILDER (UTF-16 SAFE)
+# ==========================================
+def _utf16_len(s: str) -> int:
+    """Exact UTF-16 code unit count required by Google Docs API index arithmetic."""
+    return len((s or "").encode("utf-16-le")) // 2
+
+
+def _clean_single_line(text: str) -> str:
+    cleaned = _MD_BOLD_RE.sub(r"\1", str(text or ""))
+    return re.sub(r"\s*\r?\n+\s*", " ", cleaned).strip()
+
+
+def _find_auto_bold_leadin_end(text: str) -> int:
+    """
+    Returns character count up to and including the first ':' ONLY when:
+    - Lead-in starts the block (not inside quotes)
+    - 1 to 6 words (<= 45 chars)
+    - No http/www and no digit-colon timestamps (e.g., 6:00)
+    - Non-empty body text follows the colon
+    """
+    if not text or ":" not in text:
+        return 0
+    colon_idx = text.find(":")
+    if colon_idx <= 0:
+        return 0
+
+    raw_prefix = text[:colon_idx]
+    prefix = raw_prefix.strip()
+    rest = text[colon_idx + 1 :].strip()
+
+    if not prefix or not rest:
+        return 0
+    if len(prefix) > 45:
+        return 0
+    if prefix.startswith(('"', "'", "“", "”", "«", "(")):
+        return 0
+
+    words = prefix.split()
+    if not (1 <= len(words) <= 6):
+        return 0
+
+    low_prefix = prefix.lower()
+    if "http" in low_prefix or "www" in low_prefix:
+        return 0
+
+    # Exclude digit-colon timestamps or ratios like "6:00" or "12:30"
+    if re.search(r"\d$", raw_prefix) and re.match(r"^\d", text[colon_idx + 1 :]):
+        return 0
+
+    return colon_idx + 1
+
+
+def _table_rows_to_comparison_bullets(rows) -> list[dict]:
+    """Converts a 2D Arabic table cleanly into formatted RTL comparison bullet blocks."""
+    clean_rows = [
+        [_clean_single_line(c) for c in row]
+        for row in (rows or [])
+        if isinstance(row, list) and any(_clean_single_line(c) for c in row)
+    ]
+    if not clean_rows:
+        return []
+
+    bullet_blocks = []
+    if len(clean_rows) >= 2 and len(clean_rows[0]) >= 2:
+        headers = clean_rows[0]
+        for data_row in clean_rows[1:]:
+            lead = data_row[0] if len(data_row) > 0 else ""
+            parts = []
+            for c_idx in range(1, len(data_row)):
+                val = data_row[c_idx]
+                if not val:
+                    continue
+                hdr = headers[c_idx] if c_idx < len(headers) else ""
+                parts.append(f"{hdr}: {val}" if hdr else val)
+            if lead and parts:
+                line = f"{lead}: " + " — ".join(parts)
+            elif lead:
+                line = lead
+            elif parts:
+                line = " — ".join(parts)
+            else:
+                continue
+            bullet_blocks.append({"block_type": "bullet", "text": line})
+        return bullet_blocks
+
+    for row in clean_rows:
+        line = " — ".join(c for c in row if c)
+        if line:
+            bullet_blocks.append({"block_type": "bullet", "text": line})
+    return bullet_blocks
+
+
+def _normalize_blocks_for_push(finalized_paragraphs, table_output: str = "native_table"):
+    """Normalizes plain strings or structured block dicts into push-ready blocks."""
+    normalized = []
+    saw_table = False
+    used_native_table = False
+    converted_table_to_bullets = False
+
     for item in finalized_paragraphs or []:
-        raw = item.get("final_arabic", "") if isinstance(item, dict) else str(item)
-        single_line = re.sub(r"\s*\r?\n+\s*", " ", raw).strip()
-        if single_line:
-            cleaned_paras.append(single_line)
+        if isinstance(item, dict):
+            btype = str(item.get("block_type") or "paragraph").strip().lower()
+            if btype == "table":
+                saw_table = True
+                rows_raw = (
+                    item.get("user_table_rows")
+                    or item.get("arabic_table_rows")
+                    or item.get("table_rows")
+                    or []
+                )
+                clean_rows = [
+                    [_clean_single_line(c) for c in r]
+                    for r in rows_raw
+                    if isinstance(r, list) and any(_clean_single_line(c) for c in r)
+                ]
+                if not clean_rows:
+                    fallback_txt = _clean_single_line(item.get("user_arabic") or item.get("final_arabic") or "")
+                    if fallback_txt:
+                        normalized.append({"block_type": "paragraph", "text": fallback_txt})
+                    continue
 
-    arabic_text = "\n\n".join(cleaned_paras)
-    if not arabic_text or not re.search(r"[\u0600-\u06FF]", arabic_text):
+                has_merged = bool(item.get("has_merged_cells", False))
+                col_counts = {len(r) for r in clean_rows}
+                is_rectangular = len(col_counts) == 1 and next(iter(col_counts), 0) >= 1
+
+                if table_output == "native_table" and not has_merged and is_rectangular:
+                    used_native_table = True
+                    normalized.append({
+                        "block_type": "table",
+                        "table_rows": clean_rows,
+                        "num_rows": len(clean_rows),
+                        "num_cols": len(clean_rows[0]),
+                    })
+                else:
+                    converted_table_to_bullets = True
+                    normalized.extend(_table_rows_to_comparison_bullets(clean_rows))
+            else:
+                raw_txt = (
+                    item.get("user_arabic")
+                    if item.get("user_arabic") is not None
+                    else item.get("final_arabic", "")
+                )
+                single_line = _clean_single_line(raw_txt)
+                if single_line:
+                    if btype in ("bullet", "numbered"):
+                        single_line = re.sub(r"^[•●◦▪▫]\s*", "", single_line).strip()
+                    normalized.append({
+                        "block_type": btype if btype in ("title", "heading_1", "heading_2", "heading_3", "bullet", "numbered", "paragraph") else "paragraph",
+                        "text": single_line,
+                    })
+        else:
+            single_line = _clean_single_line(item)
+            if single_line:
+                normalized.append({"block_type": "paragraph", "text": single_line})
+
+    return normalized, saw_table, used_native_table, converted_table_to_bullets
+
+
+def _find_separator_index(body_content):
+    for elem in body_content or []:
+        if "paragraph" in elem:
+            p_text = _extract_paragraph_text(elem.get("paragraph", {}))
+            if DOC_SEPARATOR in p_text:
+                return elem.get("startIndex")
+    return None
+
+
+def _fetch_doc_body(docs_svc, file_id: str):
+    try:
+        document = docs_svc.documents().get(documentId=file_id, includeTabsContent=True).execute()
+    except Exception:
+        document = docs_svc.documents().get(documentId=file_id).execute()
+    return _get_main_body_content(document)
+
+
+def _clear_above_separator(docs_svc, file_id: str) -> bool:
+    """
+    Safely deletes all existing Arabic content above DOC_SEPARATOR, even if
+    the previous Arabic draft ends with a table touching DOC_SEPARATOR.
+    Returns True if DOC_SEPARATOR existed in the document.
+    """
+    body_content = _fetch_doc_body(docs_svc, file_id)
+    sep_start = _find_separator_index(body_content)
+
+    if sep_start is None:
+        return False
+    if sep_start <= 1:
+        return True
+
+    # Fast path: atomic deletion of [1, sep_start]
+    try:
+        docs_svc.documents().batchUpdate(
+            documentId=file_id,
+            body={
+                "requests": [{
+                    "deleteContentRange": {
+                        "range": {"startIndex": 1, "endIndex": sep_start}
+                    }
+                }]
+            },
+        ).execute()
+        return True
+    except Exception:
+        # Boundary guard fallback when a table sits right against DOC_SEPARATOR:
+        # 1) Delete any tables above DOC_SEPARATOR in reverse index order
+        table_ranges = [
+            (elem.get("startIndex"), elem.get("endIndex"))
+            for elem in body_content
+            if "table" in elem and elem.get("endIndex") and elem.get("endIndex") <= sep_start
+        ]
+        if table_ranges:
+            del_reqs = [
+                {"deleteContentRange": {"range": {"startIndex": t_s, "endIndex": t_e}}}
+                for t_s, t_e in sorted(table_ranges, key=lambda x: x[0], reverse=True)
+                if t_s and t_e and t_e > t_s
+            ]
+            if del_reqs:
+                docs_svc.documents().batchUpdate(
+                    documentId=file_id, body={"requests": del_reqs}
+                ).execute()
+
+        # 2) Re-fetch separator position and clear remaining paragraphs above it
+        body_after = _fetch_doc_body(docs_svc, file_id)
+        sep_after = _find_separator_index(body_after)
+        if sep_after is not None and sep_after > 1:
+            docs_svc.documents().batchUpdate(
+                documentId=file_id,
+                body={
+                    "requests": [{
+                        "deleteContentRange": {
+                            "range": {"startIndex": 1, "endIndex": sep_after}
+                        }
+                    }]
+                },
+            ).execute()
+        return True
+
+
+def _build_text_chunk_requests_at_index_1(chunk_blocks: list) -> list:
+    """Builds exact UTF-16-indexed insert + RTL + heading/list + auto-bold lead-in requests at index 1."""
+    if not chunk_blocks:
+        return []
+
+    chunk_text = "".join(b["text"] + "\n" for b in chunk_blocks)
+    total_u16 = _utf16_len(chunk_text)
+
+    reqs = [
+        {
+            "insertText": {
+                "location": {"index": 1},
+                "text": chunk_text,
+            }
+        },
+        {
+            "updateTextStyle": {
+                "range": {"startIndex": 1, "endIndex": 1 + total_u16},
+                "textStyle": {"bold": False},
+                "fields": "bold",
+            }
+        },
+    ]
+
+    cursor = 1
+    list_runs = []  # (list_type, run_start, run_end)
+    cur_list_type = None
+    cur_list_start = None
+    cur_list_end = None
+
+    for b in chunk_blocks:
+        text = b["text"]
+        btype = b["block_type"]
+        line_u16 = _utf16_len(text)
+        p_start = cursor
+        p_end = cursor + line_u16 + 1
+
+        named_style = _HEADING_STYLE_MAP.get(btype, "NORMAL_TEXT")
+        para_style = {
+            "namedStyleType": named_style,
+            "direction": "RIGHT_TO_LEFT",
+        }
+        fields = ["namedStyleType", "direction"]
+
+        if btype in _HEADING_STYLE_MAP:
+            para_style["spaceAbove"] = {"magnitude": 10, "unit": "PT"}
+            para_style["spaceBelow"] = {"magnitude": 4, "unit": "PT"}
+            fields.extend(["spaceAbove", "spaceBelow"])
+        elif btype in ("bullet", "numbered"):
+            para_style["spaceBelow"] = {"magnitude": 3, "unit": "PT"}
+            fields.append("spaceBelow")
+        else:
+            para_style["spaceBelow"] = {"magnitude": 6, "unit": "PT"}
+            fields.append("spaceBelow")
+
+        reqs.append({
+            "updateParagraphStyle": {
+                "range": {"startIndex": p_start, "endIndex": p_end},
+                "paragraphStyle": para_style,
+                "fields": ",".join(fields),
+            }
+        })
+
+        # Safe auto-bold lead-in for paragraph / bullet / numbered blocks
+        if btype in ("paragraph", "bullet", "numbered"):
+            lead_chars = _find_auto_bold_leadin_end(text)
+            if lead_chars > 0:
+                lead_u16 = _utf16_len(text[:lead_chars])
+                if lead_u16 > 0:
+                    reqs.append({
+                        "updateTextStyle": {
+                            "range": {"startIndex": p_start, "endIndex": p_start + lead_u16},
+                            "textStyle": {"bold": True},
+                            "fields": "bold",
+                        }
+                    })
+
+        # Track contiguous bullet / numbered list runs for continuous numbering
+        if btype in ("bullet", "numbered"):
+            if cur_list_type == btype:
+                cur_list_end = p_end
+            else:
+                if cur_list_type is not None:
+                    list_runs.append((cur_list_type, cur_list_start, cur_list_end))
+                cur_list_type = btype
+                cur_list_start = p_start
+                cur_list_end = p_end
+        else:
+            if cur_list_type is not None:
+                list_runs.append((cur_list_type, cur_list_start, cur_list_end))
+                cur_list_type = None
+                cur_list_start = None
+                cur_list_end = None
+
+        cursor = p_end
+
+    if cur_list_type is not None:
+        list_runs.append((cur_list_type, cur_list_start, cur_list_end))
+
+    for l_type, l_start, l_end in list_runs:
+        preset = "NUMBERED_DECIMAL_ALPHA_ROMAN" if l_type == "numbered" else "BULLET_DISC_CIRCLE_SQUARE"
+        reqs.append({
+            "createParagraphBullets": {
+                "range": {"startIndex": l_start, "endIndex": l_end},
+                "bulletPreset": preset,
+            }
+        })
+
+    return reqs
+
+
+def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
+    """
+    Executes the multi-pass Google Docs API build:
+    - Clears above DOC_SEPARATOR (or inserts DOC_SEPARATOR buffer if missing).
+    - Pass 1: Inserts text chunks (with RTL, headings, lists, auto-bold lead-ins) and native
+      table skeletons from bottom to top at index 1.
+    - Pass 2: Re-fetches live Document JSON to read exact Google-generated cell startIndex values
+      and populates every cell + RIGHT_TO_LEFT + bold header row (row 0) in strictly reverse order.
+    """
+    sep_existed = _clear_above_separator(docs_svc, file_id)
+
+    # Group blocks into contiguous text chunks and individual table blocks
+    groups = []
+    cur_text_chunk = []
+    native_tables_ordered = []
+
+    for b in blocks:
+        if b["block_type"] == "table":
+            if cur_text_chunk:
+                groups.append(("text", cur_text_chunk))
+                cur_text_chunk = []
+            groups.append(("table", b))
+            native_tables_ordered.append(b)
+        else:
+            cur_text_chunk.append(b)
+    if cur_text_chunk:
+        groups.append(("text", cur_text_chunk))
+
+    pass1_reqs = []
+    # Insert buffer above separator (or separator + buffer when first time pushing)
+    if sep_existed:
+        pass1_reqs.append({
+            "insertText": {
+                "location": {"index": 1},
+                "text": "\n\n",
+            }
+        })
+        pass1_reqs.append({
+            "updateParagraphStyle": {
+                "range": {"startIndex": 1, "endIndex": 3},
+                "paragraphStyle": {"namedStyleType": "NORMAL_TEXT", "direction": "RIGHT_TO_LEFT"},
+                "fields": "namedStyleType,direction",
+            }
+        })
+    else:
+        sep_text = f"\n\n{DOC_SEPARATOR}\n\n"
+        pass1_reqs.append({
+            "insertText": {
+                "location": {"index": 1},
+                "text": sep_text,
+            }
+        })
+        pass1_reqs.append({
+            "updateParagraphStyle": {
+                "range": {"startIndex": 1, "endIndex": 1 + _utf16_len(sep_text)},
+                "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                "fields": "namedStyleType",
+            }
+        })
+
+    # Insert groups in reverse order at index 1 (zero table-size index guessing)
+    for kind, data in reversed(groups):
+        if kind == "text":
+            pass1_reqs.extend(_build_text_chunk_requests_at_index_1(data))
+        else:
+            pass1_reqs.append({
+                "insertTable": {
+                    "rows": int(data["num_rows"]),
+                    "columns": int(data["num_cols"]),
+                    "location": {"index": 1},
+                }
+            })
+
+    docs_svc.documents().batchUpdate(
+        documentId=file_id, body={"requests": pass1_reqs}
+    ).execute()
+
+    # Pass 2: Populate native table cells in strictly reverse index order
+    if native_tables_ordered:
+        body_after = _fetch_doc_body(docs_svc, file_id)
+        sep_after = _find_separator_index(body_after)
+        found_tables = [
+            elem for elem in body_after
+            if "table" in elem and (sep_after is None or (elem.get("startIndex") or 0) < sep_after)
+        ]
+        if len(found_tables) != len(native_tables_ordered):
+            raise RuntimeError(
+                f"Table skeleton count mismatch: expected {len(native_tables_ordered)}, found {len(found_tables)}"
+            )
+
+        cell_ops = []
+        for tbl_elem, tbl_data in zip(found_tables, native_tables_ordered):
+            api_rows = tbl_elem.get("table", {}).get("tableRows", [])
+            src_ar_rows = tbl_data["table_rows"]
+            if len(api_rows) != len(src_ar_rows):
+                raise RuntimeError("Table row count mismatch after Docs skeleton creation.")
+
+            for r_idx, (api_row, ar_row) in enumerate(zip(api_rows, src_ar_rows)):
+                api_cells = api_row.get("tableCells", [])
+                if len(api_cells) != len(ar_row):
+                    raise RuntimeError("Table column count mismatch after Docs skeleton creation.")
+                for c_idx, (api_cell, cell_text) in enumerate(zip(api_cells, ar_row)):
+                    cell_content = api_cell.get("content", [])
+                    cell_start = None
+                    for sub in cell_content:
+                        if "paragraph" in sub and sub.get("startIndex") is not None:
+                            cell_start = int(sub["startIndex"])
+                            break
+                    if cell_start is None:
+                        raise RuntimeError("Unable to locate startIndex for Google Docs table cell.")
+                    cell_ops.append((cell_start, cell_text, r_idx == 0))
+
+        # Strictly reverse index order guarantees zero index shift across all cell writes
+        cell_ops.sort(key=lambda x: x[0], reverse=True)
+        pass2_reqs = []
+        for cell_start, cell_text, is_header in cell_ops:
+            if cell_text:
+                u16_len = _utf16_len(cell_text)
+                pass2_reqs.append({
+                    "insertText": {
+                        "location": {"index": cell_start},
+                        "text": cell_text,
+                    }
+                })
+                pass2_reqs.append({
+                    "updateParagraphStyle": {
+                        "range": {"startIndex": cell_start, "endIndex": cell_start + u16_len + 1},
+                        "paragraphStyle": {"direction": "RIGHT_TO_LEFT"},
+                        "fields": "direction",
+                    }
+                })
+                pass2_reqs.append({
+                    "updateTextStyle": {
+                        "range": {"startIndex": cell_start, "endIndex": cell_start + u16_len},
+                        "textStyle": {"bold": bool(is_header)},
+                        "fields": "bold",
+                    }
+                })
+            else:
+                pass2_reqs.append({
+                    "updateParagraphStyle": {
+                        "range": {"startIndex": cell_start, "endIndex": cell_start + 1},
+                        "paragraphStyle": {"direction": "RIGHT_TO_LEFT"},
+                        "fields": "direction",
+                    }
+                })
+
+        if pass2_reqs:
+            docs_svc.documents().batchUpdate(
+                documentId=file_id, body={"requests": pass2_reqs}
+            ).execute()
+
+
+def _blocks_contain_arabic(blocks) -> bool:
+    for b in blocks or []:
+        if b.get("block_type") == "table":
+            for r in b.get("table_rows") or []:
+                for c in r:
+                    if re.search(r"[\u0600-\u06FF]", str(c or "")):
+                        return True
+        elif re.search(r"[\u0600-\u06FF]", str(b.get("text", ""))):
+            return True
+    return False
+
+
+def push_to_drive_clean(file_id: str, finalized_paragraphs, table_output: str = "native_table"):
+    """
+    Format-preserving native RTL Google Docs rebuilder with UTF-16 safety and
+    automatic bullet fallback whenever native table creation fails or has merged cells.
+    Backward-compatible with plain list[str] inputs.
+    Returns (success: bool, info_or_error: str).
+    """
+    effective_table_mode = table_output if table_output in VALID_TABLE_OUTPUTS else "native_table"
+    blocks, saw_table, used_native_table, converted_to_bullets = _normalize_blocks_for_push(
+        finalized_paragraphs, table_output=effective_table_mode
+    )
+
+    if not blocks or not _blocks_contain_arabic(blocks):
         return False, "لا يوجد نص عربي صالح لرفعه إلى Google Drive."
 
     try:
         docs_svc, _, _ = _build_fresh_google_services()
-        try:
-            document = docs_svc.documents().get(documentId=file_id, includeTabsContent=True).execute()
-        except Exception:
-            document = docs_svc.documents().get(documentId=file_id).execute()
-
-        body_content = _get_main_body_content(document)
-        sep_start = None
-        for elem in body_content:
-            if "paragraph" in elem:
-                p_text = "".join(
-                    run.get("textRun", {}).get("content", "")
-                    for run in elem.get("paragraph", {}).get("elements", [])
-                    if "textRun" in run
+        if used_native_table:
+            try:
+                _execute_structured_docs_push(docs_svc, file_id, blocks)
+                return True, "native_table"
+            except Exception:
+                # Automatic safety net: clear top half and push tables as formatted RTL comparison bullets
+                fallback_blocks, _, _, _ = _normalize_blocks_for_push(
+                    finalized_paragraphs, table_output="bullets"
                 )
-                if DOC_SEPARATOR in p_text:
-                    sep_start = elem.get("startIndex")
-                    break
+                _execute_structured_docs_push(docs_svc, file_id, fallback_blocks)
+                return True, "bullets_fallback"
 
-        requests_arr = []
-        if sep_start is not None:
-            if sep_start > 1:
-                requests_arr.append({
-                    "deleteContentRange": {
-                        "range": {"startIndex": 1, "endIndex": sep_start}
-                    }
-                })
-            requests_arr.append({
-                "insertText": {
-                    "location": {"index": 1},
-                    "text": arabic_text + "\n\n\n",
-                }
-            })
-        else:
-            requests_arr.append({
-                "insertText": {
-                    "location": {"index": 1},
-                    "text": arabic_text + f"\n\n\n{DOC_SEPARATOR}\n\n",
-                }
-            })
-
-        docs_svc.documents().batchUpdate(documentId=file_id, body={"requests": requests_arr}).execute()
+        _execute_structured_docs_push(docs_svc, file_id, blocks)
+        if saw_table and converted_to_bullets:
+            return True, "bullets"
         return True, ""
     except Exception as e:
         return False, str(e)
 
+
 # ==========================================
-# 8. LOCAL FFMPEG MP3 CONVERSION, UPLOAD & GAS PROXY
+# 9. LOCAL FFMPEG MP3 CONVERSION, UPLOAD & GAS PROXY
 # ==========================================
 def _set_audio_error(msg: str):
     try:
         st.session_state["last_audio_error"] = msg
     except Exception:
         pass
+
 
 def _convert_bytes_to_mp3(audio_bytes: bytes, source_ext: str) -> bytes:
     """Converts WAV/M4A/non-MP3 audio bytes into mono 128kbps MP3 locally using ffmpeg."""
@@ -1132,6 +2074,7 @@ def _convert_bytes_to_mp3(audio_bytes: bytes, source_ext: str) -> bytes:
                     os.remove(p)
                 except Exception:
                     pass
+
 
 def upload_audio_to_drive(uploaded_file, doc_name, parent_folder_id):
     _set_audio_error("")
@@ -1183,6 +2126,7 @@ def upload_audio_to_drive(uploaded_file, doc_name, parent_folder_id):
     except Exception as e:
         _set_audio_error(str(e))
         return None
+
 
 def proxy_deploy_to_gas(doc_id, doc_name, aud_link, sub_id):
     gas_url = st.secrets.get("GAS_WEBAPP_URL")
