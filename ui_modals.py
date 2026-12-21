@@ -88,7 +88,7 @@ def _blocks_have_arabic_drive(blocks) -> bool:
 
 
 def _refresh_workspace_widget_keys(file_id: str, app_mode: str, segments: list):
-    """Refreshes paragraph (edit_*, edit_ar_*) and table cell (edit_tbl_*) widget keys after retry."""
+    """Refreshes paragraph (edit_*, edit_ar_*) and table cell (edit_tbl_*) widget keys after AI generation/retry."""
     prefix_tbl = f"edit_tbl_{file_id}_"
     for k in list(st.session_state.keys()):
         if k.startswith(prefix_tbl):
@@ -726,6 +726,166 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
     }
 
 
+def _execute_workspace_initial_ai(payload: dict) -> dict:
+    """Live progress popup for initial AI translation (Translator Mode) or review (Reviewer Mode)."""
+    file_id = payload["file_id"]
+    doc_name = payload.get("doc_name", "Document")
+    app_mode = payload["app_mode"]
+    glossary_pairs = payload.get("glossary_pairs") or []
+    user_email = payload.get("user_email", "")
+    session_row_index = payload.get("session_row_index")
+    pretranslated_segments = payload.get("pretranslated_segments")
+    is_translator = app_mode == "Translator Mode"
+    t0 = time.time()
+
+    fail_key = f"init_ai_failed_{file_id}"
+    st.session_state.pop(fail_key, None)
+
+    prog = st.progress(0.05, text=f"📖 جاري قراءة المقالة من Google Drive: {doc_name}...")
+    live_info = st.empty()
+    errs = []
+    used_models = set()
+
+    status_title = (
+        f"⚡ جاري تجهيز الترجمة الأولية: {doc_name}"
+        if is_translator
+        else f"⚡ جاري تجهيز مسودة التدقيق: {doc_name}"
+    )
+
+    with st.status(status_title, expanded=True) as status_box:
+        st.write("📖 قراءة النص والعناصر البنيوية من Google Drive...")
+        raw_paras = extract_text_from_drive(file_id)
+        if not raw_paras:
+            err_msg = "تعذّر قراءة نص المقالة من Google Drive أو أن الملف فارغ."
+            st.session_state[fail_key] = err_msg
+            prog.progress(1.0, text="❌ تعذّرت قراءة الملف")
+            live_info.empty()
+            status_box.update(label="❌ تعذّرت قراءة الملف من Drive", state="error", expanded=False)
+            return {
+                "ok": False,
+                "level": "error",
+                "headline": f"❌ {err_msg}",
+                "details": ["تأكد من أن الملف غير فارغ ثم أعد المحاولة."],
+            }
+
+        doc_prefs = get_doc_format_prefs(file_id)
+        paras = apply_doc_profile_to_blocks(raw_paras, doc_prefs.get("doc_profile", "auto"))
+        prog.progress(0.15, text=f"🤖 بدء المعالجة بالذكاء الاصطناعي ({len(paras)} عنصر)...")
+
+        if is_translator:
+            st.write(f"🤖 تشغيل محرك الترجمة المزدوجة (2-Pass) لـ {len(paras)} عنصر...")
+        else:
+            st.write(f"🤖 تشغيل محرك التدقيق الذكي ومقارنة القاموس لـ {len(paras)} عنصر...")
+
+        def _on_batch(cur, tot, m):
+            if m:
+                used_models.add(m)
+            ratio = 0.15 + 0.78 * (cur / max(tot, 1))
+            elapsed_now = format_elapsed_ar(time.time() - t0)
+            step_lbl = "المرحلة" if is_translator else "دفعة التدقيق"
+            prog.progress(min(ratio, 0.93), text=f"⚡ {step_lbl} {cur}/{tot} ({elapsed_now})")
+            live_info.info(
+                f"⚡ **المقالة:** {doc_name}  |  **{step_lbl}:** {cur}/{tot}  |  "
+                f"**النموذج:** `{m or 'جارٍ...'}`  |  **الزمن المنقضي:** {elapsed_now}"
+            )
+
+        if is_translator:
+            processed_results, m_used = run_translator_ai_pipeline(
+                paras,
+                glossary_pairs,
+                on_batch_done=_on_batch,
+                error_sink=errs,
+            )
+            if m_used:
+                used_models.add(m_used)
+        else:
+            processed_results = run_reviewer_ai_pipeline(
+                paras,
+                glossary_pairs,
+                existing_trans_segments=pretranslated_segments,
+                on_batch_done=_on_batch,
+                error_sink=errs,
+            )
+            m_used = ""
+
+        if errs:
+            st.session_state["last_ai_error"] = errs[-1]
+
+        if not processed_results:
+            err_msg = (
+                errs[-1]
+                if errs
+                else "لم يتمكن محرك الذكاء الاصطناعي من تجهيز الفقرات (تحقق من مفاتيح GEMINI_API_KEYS)."
+            )
+            st.session_state[fail_key] = err_msg
+            prog.progress(1.0, text="❌ تعذّرت المعالجة")
+            live_info.empty()
+            status_box.update(label="❌ تعذّرت معالجة المقالة", state="error", expanded=False)
+            return {
+                "ok": False,
+                "level": "error",
+                "headline": f"❌ تعذّرت معالجة '{doc_name}': {err_msg}",
+                "details": ["يمكنك إغلاق النافذة والضغط على زر إعادة المحاولة."],
+            }
+
+        prog.progress(0.96, text="💾 حفظ المسودة الأولية في Google Sheets...")
+        st.write("💾 حفظ المسودة وتجهيز مساحة العمل...")
+        if session_row_index and any(
+            re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", ""))) for item in processed_results
+        ):
+            save_draft_to_sheet(
+                file_id,
+                user_email,
+                session_row_index,
+                processed_results,
+                mode=app_mode,
+            )
+
+        st.session_state["processed_data"] = processed_results
+        _refresh_workspace_widget_keys(file_id, app_mode, processed_results)
+
+        st_tag, d_cnt, t_cnt = summarize_segments(processed_results)
+        elapsed = int(time.time() - t0)
+        prog.progress(1.0, text=f"✅ اكتمل التجهيز ({format_elapsed_ar(elapsed)})")
+        live_info.empty()
+        status_box.update(
+            label="✅ مساحة العمل جاهزة!" if st_tag == "ready" else "⚠️ اكتمل التجهيز مع بعض العناصر الناقصة",
+            state="complete",
+            expanded=False,
+        )
+
+    details = [
+        f"📄 **المقالة:** {doc_name}",
+        f"📊 **العناصر الجاهزة:** {d_cnt} من {t_cnt}",
+        f"🤖 **النماذج المستخدمة:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
+    ]
+    if errs and st_tag != "ready":
+        details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+
+    if m_used == "Imported from Drive":
+        return {
+            "ok": True,
+            "level": "success",
+            "headline": f"📄 تم استيراد الترجمة الموجودة مسبقاً في Drive لـ '{doc_name}' ({t_cnt} عنصر).",
+            "details": details,
+        }
+    if st_tag == "ready":
+        action_done = "الترجمة الأولية" if is_translator else "مسودة التدقيق"
+        return {
+            "ok": True,
+            "level": "success",
+            "headline": f"✅ تم تجهيز {action_done} بالكامل ({t_cnt} عنصر) في {format_elapsed_ar(elapsed)}!",
+            "details": details,
+        }
+    return {
+        "ok": True,
+        "level": "warning",
+        "headline": f"⚠️ اكتمل {d_cnt} من {t_cnt} عنصر. يمكنك إكمال الباقي بزر إعادة التوليد داخل المحرر.",
+        "details": details,
+    }
+
+
 def _execute_workspace_ai_retry(payload: dict) -> dict:
     """Live retry modal for Translator/Reviewer workspace, refreshing both paragraph & table widget keys."""
     file_id = payload["file_id"]
@@ -1158,6 +1318,8 @@ def _dispatch_live_executor(op: dict) -> dict:
         return _execute_ai_single_retry(payload)
     if op_type == "ai_prewarm_review":
         return _execute_ai_prewarm_review(payload)
+    if op_type == "workspace_initial_ai":
+        return _execute_workspace_initial_ai(payload)
     if op_type == "workspace_ai_retry":
         return _execute_workspace_ai_retry(payload)
     if op_type == "matrix_save":
