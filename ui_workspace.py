@@ -6,13 +6,10 @@ import streamlit as st
 from ai_engine import (
     is_segment_complete,
     mirror_table_rows_to_text,
-    run_reviewer_ai_pipeline,
-    run_translator_ai_pipeline,
 )
 from services import (
     DOC_SEPARATOR,
     acquire_document_lock,
-    apply_doc_profile_to_blocks,
     extract_text_from_drive,
     fetch_glossary_pairs,
     generate_cell_html_diff,
@@ -422,9 +419,12 @@ def _render_table_segment_card(item: dict, i: int, file_id: str, app_mode: str) 
 
 def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
     glossary_pairs = fetch_glossary_pairs()
+    doc_name = task.get("doc_name", "Document")
+    fail_key = f"init_ai_failed_{file_id}"
+
     c1, c2 = st.columns([3.5, 2.5])
     with c1:
-        st.markdown(f"## 📝 Workspace: `{task.get('doc_name', 'Document')}`")
+        st.markdown(f"## 📝 Workspace: `{doc_name}`")
         render_workspace_deadline_bar(task, app_mode)
     with c2:
         b_col, s_col, g_col = st.columns([1, 1.1, 1.3])
@@ -432,6 +432,7 @@ def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
             if st.session_state.get("processed_data") is not None and st.session_state.get("session_row_index"):
                 _flush_and_save_draft(file_id, app_mode)
                 release_lock_keep_draft(file_id, st.session_state.get("session_row_index"))
+            st.session_state.pop(fail_key, None)
             st.session_state.update({
                 "active_task": None,
                 "source_file_id": None,
@@ -450,6 +451,19 @@ def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
             g_col.warning("⚠️ No Glossary")
 
     if st.session_state.get("processed_data") is None:
+        # If the live progress popup is currently open, pause workspace rendering behind it
+        if st.session_state.get("active_live_op"):
+            st.info("⏳ جاري تجهيز المقالة عبر الذكاء الاصطناعي داخل نافذة المتابعة المباشرة...")
+            return
+
+        # If a previous initial AI run failed, show the error + manual retry button (no infinite loop)
+        if st.session_state.get(fail_key):
+            st.error(f"❌ تعذّرت معالجة المقالة: `{st.session_state[fail_key]}`")
+            if st.button("🔄 إعادة محاولة تجهيز المقالة", type="primary", key=f"ws_retry_init_{file_id}"):
+                st.session_state.pop(fail_key, None)
+                st.rerun()
+            return
+
         lock = manage_document_lock(file_id, st.session_state.get("user_email"), expected_mode=app_mode)
         if lock["status"] == "blocked":
             st.error(f"🛑 **Locked:** by `{lock.get('locked_by')}`.")
@@ -461,63 +475,26 @@ def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
         elif lock["status"] == "clear":
             st.session_state["session_row_index"] = lock["row_index"]
             acquire_document_lock(file_id, st.session_state.get("user_email"), lock["row_index"])
-            raw_paras = extract_text_from_drive(file_id)
-            if not raw_paras:
-                st.error("❌ تعذّر قراءة نص المقالة من Google Drive أو أن الملف فارغ.")
-                return
-
-            doc_prefs = get_doc_format_prefs(file_id)
-            paras = apply_doc_profile_to_blocks(raw_paras, doc_prefs.get("doc_profile", "auto"))
-
-            progress_bar = st.progress(0)
-            live_status = st.empty()
-            live_status.info("⏳ جاري معالجة المقالة عبر الذكاء الاصطناعي... يرجى الانتظار.")
-            errs = []
-
-            if app_mode == "Translator Mode":
-                processed_results, _ = run_translator_ai_pipeline(
-                    paras,
-                    glossary_pairs,
-                    on_batch_done=lambda cur, tot, m: (
-                        progress_bar.progress(cur / max(tot, 1)),
-                        live_status.info(f"⚡ المرحلة {cur}/{tot} ({m or 'جارٍ...'})..."),
-                    ),
-                    error_sink=errs,
-                )
-            else:
-                processed_results = run_reviewer_ai_pipeline(
-                    paras,
-                    glossary_pairs,
-                    existing_trans_segments=lock.get("pretranslated_segments"),
-                    on_batch_done=lambda cur, tot, m: (
-                        progress_bar.progress(cur / max(tot, 1)),
-                        live_status.info(f"⚡ دفعة التدقيق {cur}/{tot} ({m or 'جارٍ...'})..."),
-                    ),
-                    error_sink=errs,
-                )
-
-            if errs:
-                st.session_state["last_ai_error"] = errs[-1]
-
-            if not processed_results:
-                err_msg = (
-                    errs[-1]
-                    if errs
-                    else "لم يتمكن محرك الذكاء الاصطناعي من تجهيز الفقرات (تحقق من مفاتيح GEMINI_API_KEYS)."
-                )
-                st.error(f"❌ تعذّرت معالجة المقالة: `{err_msg}`")
-                return
-
-            if any(re.search(r"[\u0600-\u06FF]", str(item.get("user_arabic", ""))) for item in processed_results):
-                save_draft_to_sheet(
-                    file_id,
-                    st.session_state.get("user_email"),
-                    st.session_state.get("session_row_index"),
-                    processed_results,
-                    mode=app_mode,
-                )
-            st.session_state["processed_data"] = processed_results
-            st.rerun()
+            modal_title = (
+                f"⚡ تجهيز الترجمة الأولية: {doc_name}"
+                if app_mode == "Translator Mode"
+                else f"⚡ تجهيز مسودة التدقيق: {doc_name}"
+            )
+            start_live_operation(
+                op_type="workspace_initial_ai",
+                title=modal_title,
+                payload={
+                    "file_id": file_id,
+                    "doc_name": doc_name,
+                    "app_mode": app_mode,
+                    "glossary_pairs": glossary_pairs,
+                    "user_email": st.session_state.get("user_email", ""),
+                    "session_row_index": lock["row_index"],
+                    "pretranslated_segments": lock.get("pretranslated_segments"),
+                },
+                close_label="✅ فتح مساحة العمل",
+            )
+            return
 
     processed_segments = st.session_state.get("processed_data") or []
     empty_segments_count = sum(1 for item in processed_segments if not is_segment_complete(item))
@@ -530,7 +507,7 @@ def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
             _sync_ui_widgets_to_state(file_id, app_mode)
             start_live_operation(
                 op_type="workspace_ai_retry",
-                title=f"🔄 إكمال العناصر الناقصة: {task.get('doc_name', 'Document')}",
+                title=f"🔄 إكمال العناصر الناقصة: {doc_name}",
                 payload={
                     "file_id": file_id,
                     "app_mode": app_mode,
@@ -660,7 +637,7 @@ def _render_editor_workspace(task: dict, file_id: str, app_mode: str):
 
                 start_live_operation(
                     op_type="workspace_push",
-                    title=f"🚀 تسليم المهمة: {task.get('doc_name', 'Document')}",
+                    title=f"🚀 تسليم المهمة: {doc_name}",
                     payload={
                         "file_id": file_id,
                         "task": task,
