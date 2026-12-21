@@ -958,4 +958,210 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                 pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
             with st.container(border=True):
-                h_stage, h_title, h_lbl = st.columns([2.6
+                h_stage, h_title, h_lbl = st.columns([2.6, 5.2, 1.0])
+                stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
+                new_s = h_stage.selectbox(
+                    "المرحلة الإدارية",
+                    stage_options,
+                    index=stage_options.index(cur_status),
+                    format_func=lambda s, cs=cur_status: format_stage_dropdown(s, cs),
+                    key=f"mx_s_{uid}",
+                    label_visibility="collapsed",
+                )
+                safe_doc_name = html_lib.escape(t.get("doc_name", "Untitled"))
+                h_title.markdown(
+                    f"<div class='mx-header-bar' style='background:{bg_tint};border-right:5px solid {accent_color};'>"
+                    f"<a class='mx-title-link' href='https://docs.google.com/document/d/{d_id}/edit' target='_blank'>📄 {safe_doc_name}</a>"
+                    f"<div class='mx-pills-wrap'>{pills_html}</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+                h_lbl.markdown(
+                    f"<div class='mx-article-num' style='background:{accent_color};'>المقالة {disp_num}</div>",
+                    unsafe_allow_html=True,
+                )
+
+                c_rec, c_rev, c_tr, c_lbl_vol = st.columns([2.6, 2.6, 2.6, 1.0])
+
+                row_t_opts = base_t_opts if cur_t in base_t_opts else base_t_opts + [cur_t]
+                row_r_opts = base_r_opts if cur_r in base_r_opts else base_r_opts + [cur_r]
+                row_rec_opts = base_rec_opts if cur_rec in base_rec_opts else base_rec_opts + [cur_rec]
+
+                tr_cls, tr_lbl = get_role_header_meta("Translation", cur_status, cur_phase, cur_t, cur_rec)
+                rev_cls, rev_lbl = get_role_header_meta("Review", cur_status, cur_phase, cur_t, cur_rec)
+                rec_cls, rec_lbl = get_role_header_meta("Recording", cur_status, cur_phase, cur_t, cur_rec)
+
+                with c_rec:
+                    st.markdown(f"<div class='{rec_cls}'>{rec_lbl}</div>", unsafe_allow_html=True)
+                    new_rec = st.selectbox(
+                        "المسجل",
+                        row_rec_opts,
+                        index=row_rec_opts.index(cur_rec),
+                        format_func=lambda x: format_vol_name(x, vols),
+                        key=f"mx_rec_{uid}",
+                        label_visibility="collapsed",
+                    )
+                with c_rev:
+                    st.markdown(f"<div class='{rev_cls}'>{rev_lbl}</div>", unsafe_allow_html=True)
+                    new_r = st.selectbox(
+                        "المدقق",
+                        row_r_opts,
+                        index=row_r_opts.index(cur_r),
+                        format_func=lambda x: format_vol_name(x, vols),
+                        key=f"mx_r_{uid}",
+                        label_visibility="collapsed",
+                    )
+                with c_tr:
+                    st.markdown(f"<div class='{tr_cls}'>{tr_lbl}</div>", unsafe_allow_html=True)
+                    new_t = st.selectbox(
+                        "المترجم",
+                        row_t_opts,
+                        index=row_t_opts.index(cur_t),
+                        format_func=lambda x: format_vol_name(x, vols) if x else "🤖 AI Bypass / غير معين",
+                        key=f"mx_t_{uid}",
+                        label_visibility="collapsed",
+                    )
+                with c_lbl_vol:
+                    st.markdown(
+                        "<div style='height:36px;'></div><div class='mx-row-label'>الخدم</div>",
+                        unsafe_allow_html=True,
+                    )
+
+                d_rec, d_rev, d_tr, d_lbl_date = st.columns([2.6, 2.6, 2.6, 1.0])
+                new_rec_date = d_rec.date_input(
+                    "موعد التسجيل",
+                    value=orig_rec_date,
+                    key=f"mx_recdue_{uid}",
+                    label_visibility="collapsed",
+                )
+                new_r_date = d_rev.date_input(
+                    "موعد التدقيق",
+                    value=orig_r_date,
+                    key=f"mx_rdue_{uid}",
+                    label_visibility="collapsed",
+                )
+                new_t_date = d_tr.date_input(
+                    "موعد الترجمة",
+                    value=orig_t_date,
+                    key=f"mx_tdue_{uid}",
+                    label_visibility="collapsed",
+                )
+                d_lbl_date.markdown("<div class='mx-row-label'>تاريخ التسليم</div>", unsafe_allow_html=True)
+
+                form_entries.append({
+                    "task": t,
+                    "new_s": new_s,
+                    "new_t": new_t,
+                    "new_r": new_r,
+                    "new_rec": new_rec,
+                    "orig_t_date": orig_t_date,
+                    "orig_r_date": orig_r_date,
+                    "orig_rec_date": orig_rec_date,
+                    "new_t_date": new_t_date,
+                    "new_r_date": new_r_date,
+                    "new_rec_date": new_rec_date,
+                })
+
+        save_bottom = st.form_submit_button(
+            "💾 حفظ جميع التعديلات في المصفوفة",
+            type="primary",
+            use_container_width=True,
+        )
+
+    # Processing block intentionally placed OUTSIDE st.form(...) so dialogs trigger cleanly
+    if save_top or save_bottom:
+        changed_entries = []
+        for entry in form_entries:
+            t_orig = entry["task"]
+            skip_audio = entry["new_rec"] == "SKIP_AUDIO"
+            changed = (
+                entry["new_s"] != t_orig.get("status", "")
+                or entry["new_t"] != t_orig.get("translator", "")
+                or entry["new_r"] != t_orig.get("reviewer", "")
+                or entry["new_rec"] != t_orig.get("recorder", "")
+                or entry["new_t_date"] != entry["orig_t_date"]
+                or entry["new_r_date"] != entry["orig_r_date"]
+                or (not skip_audio and entry["new_rec_date"] != entry["orig_rec_date"])
+                or (skip_audio and bool(t_orig.get("rec_due", "")))
+            )
+            if changed:
+                changed_entries.append(entry)
+
+        if not changed_entries:
+            trigger_result_modal(
+                level="info",
+                title="ℹ️ لا توجد تعديلات للحفظ",
+                summary="لم يتم رصد أي تعديل جديد في مصفوفة المتابعة.",
+            )
+        else:
+            start_live_operation(
+                op_type="matrix_save",
+                title=f"💾 حفظ تعديلات مصفوفة المتابعة ({len(changed_entries)} مقالة)",
+                payload={
+                    "changed_entries": changed_entries,
+                    "send_auto_emails": send_auto_emails,
+                    "vols": vols,
+                },
+                close_label="✅ إغلاق وتحديث المصفوفة",
+            )
+
+    # ---------------------------------------------------------
+    # 4. SECONDARY QUICK ACTIONS (PRE-WARM REVIEW & UNLOCK)
+    # ---------------------------------------------------------
+    review_action_tasks = []
+    for t_idx, t in filtered_tasks:
+        d_id = t.get("doc_id")
+        if get_phase_from_status(t.get("status", "")) == "Review":
+            s_info = sessions_map.get(d_id)
+            if not (s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "ready"):
+                is_part = bool(
+                    s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "partial"
+                )
+                review_action_tasks.append((t_idx, t, s_info, is_part))
+
+    with st.expander(
+        "🛠️ إجراءات متقدمة (تجهيز التدقيق بالذكاء الاصطناعي / فك أقفال الجلسات)",
+        expanded=bool(review_action_tasks),
+    ):
+        if review_action_tasks:
+            st.markdown("**⚡ مقالات في مرحلة التدقيق تحتاج تجهيزاً مسبقاً:**")
+            for t_idx, t, s_info, is_part in review_action_tasks:
+                d_id = t.get("doc_id")
+                uid = f"{d_id}_{t.get('row_index', t_idx)}_{t_idx}"
+                rc1, rc2 = st.columns([4, 1.4])
+                rc1.markdown(f"📄 **{t.get('doc_name')}** — المدقق: `{format_vol_name(t.get('reviewer'), vols)}`")
+                lbl = "🔄 إكمال التدقيق" if is_part else "⚡ تجهيز التدقيق"
+                if rc2.button(lbl, key=f"prewarm_rev_{uid}", use_container_width=True):
+                    start_live_operation(
+                        op_type="ai_prewarm_review",
+                        title=f"{lbl}: {t.get('doc_name')}",
+                        payload={
+                            "doc_id": d_id,
+                            "doc_name": t.get("doc_name"),
+                            "is_part": is_part,
+                            "session_segments": list(s_info["segments"]) if s_info else None,
+                            "session_mode": s_info.get("mode", "") if s_info else "",
+                            "glossary_pairs": glossary_pairs_admin,
+                        },
+                        close_label="✅ إغلاق وتحديث المصفوفة",
+                    )
+            st.divider()
+
+        st.markdown("**🔓 فك قفل جلسة مقالة معينة (مع الحفاظ على المسودة):**")
+        u1, u2 = st.columns([4, 1.4])
+        unlock_options = {
+            f"{t.get('doc_name')} (Row {t.get('row_index')})": t.get("doc_id") for _, t in filtered_tasks
+        }
+        sel_unlock_lbl = u1.selectbox(
+            "اختر المقالة لفك قفلها:",
+            list(unlock_options.keys()),
+            key="quick_unlock_sel",
+            label_visibility="collapsed",
+        )
+        if u2.button("🔓 فك القفل الآن", key="quick_unlock_btn", use_container_width=True):
+            admin_force_unlock(unlock_options[sel_unlock_lbl])
+            trigger_result_modal(
+                level="success",
+                title="🔓 تم فك قفل الجلسة",
+                summary=f"تم فك قفل الجلسة لـ '{sel_unlock_lbl}' مع الحفاظ الكامل على المسودة المحفوظة.",
+            )
