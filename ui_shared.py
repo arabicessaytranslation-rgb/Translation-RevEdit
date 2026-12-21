@@ -20,6 +20,7 @@ from services import (
     parse_sheet_date,
 )
 
+
 # ==========================================
 # 1. GLOBAL CUSTOM CSS
 # ==========================================
@@ -202,6 +203,99 @@ def apply_custom_css():
             margin-bottom: 12px;
         }
 
+        /* --- BLOCK-TYPE BADGES & UNIFIED RTL TABLE EDITOR --- */
+        .blk-badge {
+            display: inline-block;
+            font-family: 'Cairo', sans-serif;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 10px;
+            border-radius: 999px;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        .blk-badge-heading {
+            background: rgba(56, 189, 248, 0.18);
+            color: #38BDF8;
+            border: 1px solid rgba(56, 189, 248, 0.45);
+        }
+        .blk-badge-list {
+            background: rgba(167, 139, 250, 0.18);
+            color: #C4B5FD;
+            border: 1px solid rgba(167, 139, 250, 0.45);
+        }
+        .blk-badge-table {
+            background: rgba(16, 185, 129, 0.18);
+            color: #34D399;
+            border: 1px solid rgba(16, 185, 129, 0.45);
+        }
+        .tbl-row-header {
+            direction: rtl;
+            text-align: right;
+            font-family: 'Cairo', sans-serif;
+            font-size: 13px;
+            font-weight: 800;
+            color: #FDE68A;
+            background: rgba(245, 158, 11, 0.14);
+            border-right: 4px solid #F59E0B;
+            padding: 6px 12px;
+            border-radius: 6px;
+            margin: 8px 0 6px 0;
+        }
+        .tbl-row-label {
+            direction: rtl;
+            text-align: right;
+            font-family: 'Cairo', sans-serif;
+            font-size: 13px;
+            font-weight: 700;
+            color: #CBD5E1;
+            background: rgba(148, 163, 184, 0.12);
+            border-right: 3px solid #64748B;
+            padding: 5px 12px;
+            border-radius: 6px;
+            margin: 10px 0 6px 0;
+        }
+        .tbl-en-cell {
+            direction: ltr;
+            text-align: left;
+            font-family: 'Inter', sans-serif;
+            font-size: 13px;
+            line-height: 1.5;
+            background: rgba(56, 189, 248, 0.08);
+            border: 1px solid rgba(56, 189, 248, 0.24);
+            border-radius: 6px;
+            padding: 7px 10px;
+            margin-bottom: 6px;
+        }
+        .tbl-cell-diff {
+            direction: rtl;
+            text-align: right;
+            font-family: 'Cairo', sans-serif;
+            font-size: 14px;
+            line-height: 1.7;
+            background: #f8fafc;
+            color: #0f172a;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            padding: 6px 10px;
+            margin-bottom: 6px;
+        }
+        .tbl-diff-del {
+            background-color: #ffcdd2;
+            color: #b71c1c;
+            text-decoration: line-through;
+            padding: 1px 4px;
+            border-radius: 4px;
+        }
+        .tbl-diff-add {
+            background-color: #c8e6c9;
+            color: #1b5e20;
+            font-weight: 700;
+            padding: 1px 4px;
+            border-radius: 4px;
+        }
+
+        /* --- RECORDER STUDIO READING MODE & SPOKEN TABLE CARD --- */
         .reading-mode {
             font-family: 'Cairo', sans-serif;
             font-size: 22px;
@@ -214,6 +308,84 @@ def apply_custom_css():
             border-radius: 10px;
             box-shadow: 0 4px 6px rgba(0,0,0,0.05);
             border: 1px solid #e0e0e0;
+        }
+        .reading-mode h1, .reading-mode h2, .reading-mode h3, .reading-mode h4 {
+            font-family: 'Cairo', sans-serif !important;
+            color: #0f172a !important;
+            direction: rtl;
+            text-align: right;
+            margin: 18px 0 10px 0;
+            line-height: 1.6;
+        }
+        .reading-mode h1 { font-size: 30px; font-weight: 800; border-bottom: 2px solid #e2e8f0; padding-bottom: 8px; }
+        .reading-mode h2 { font-size: 26px; font-weight: 800; }
+        .reading-mode h3 { font-size: 23px; font-weight: 700; color: #1e293b !important; }
+        .reading-mode p {
+            margin: 0 0 16px 0;
+        }
+        .reading-mode ul, .reading-mode ol {
+            direction: rtl;
+            text-align: right;
+            padding-right: 28px;
+            padding-left: 0;
+            margin: 8px 0 18px 0;
+        }
+        .reading-mode li {
+            margin-bottom: 8px;
+        }
+        .rec-spoken-card {
+            direction: rtl;
+            text-align: right;
+            background-color: #f1f5f9;
+            border-right: 5px solid #0284c7;
+            border-radius: 10px;
+            padding: 18px 22px;
+            margin: 20px 0;
+            color: #0f172a;
+        }
+        .rec-spoken-title {
+            font-size: 18px;
+            font-weight: 800;
+            color: #0369a1;
+            margin-bottom: 12px;
+        }
+        .rec-spoken-item {
+            font-size: 21px;
+            line-height: 2.1;
+            margin-bottom: 10px;
+            padding-bottom: 8px;
+            border-bottom: 1px dashed #cbd5e1;
+        }
+        .rec-spoken-item:last-child {
+            border-bottom: none;
+            margin-bottom: 0;
+            padding-bottom: 0;
+        }
+        .rec-rtl-table {
+            width: 100%;
+            border-collapse: collapse;
+            direction: rtl;
+            text-align: right;
+            margin: 20px 0;
+            font-size: 19px;
+            line-height: 1.8;
+            background: #ffffff;
+        }
+        .rec-rtl-table th {
+            background: #e2e8f0;
+            color: #0f172a;
+            font-weight: 800;
+            padding: 12px 14px;
+            border: 1px solid #cbd5e1;
+        }
+        .rec-rtl-table td {
+            padding: 10px 14px;
+            border: 1px solid #cbd5e1;
+            color: #0f172a;
+            vertical-align: top;
+        }
+        .rec-rtl-table tr:nth-child(even) td {
+            background: #f8fafc;
         }
 
         .sticky-recorder {
@@ -352,7 +524,40 @@ def format_elapsed_ar(seconds):
 
 
 # ==========================================
-# 3. MATRIX STAGE BADGES & VOLUNTEER FORMATTERS
+# 3. BLOCK-TYPE & STRUCTURE BADGE HELPERS
+# ==========================================
+def build_block_type_badge_html(block_type: str) -> str:
+    bt = str(block_type or "paragraph").strip().lower()
+    if bt == "title":
+        return "<span class='blk-badge blk-badge-heading'>🏷️ عنوان رئيسي</span>"
+    if bt in ("heading_1", "heading_2", "heading_3"):
+        return "<span class='blk-badge blk-badge-heading'>🏷️ عنوان</span>"
+    if bt == "bullet":
+        return "<span class='blk-badge blk-badge-list'>• نقطة</span>"
+    if bt == "numbered":
+        return "<span class='blk-badge blk-badge-list'>🔢 قائمة مرقمة</span>"
+    if bt == "table":
+        return "<span class='blk-badge blk-badge-table'>📊 جدول</span>"
+    return ""
+
+
+def build_structure_badge_text(stats: dict) -> str:
+    """Compact Arabic structure badge for Admin Pre-Dispatch."""
+    if not stats:
+        return "📄 عادي"
+    parts = []
+    tbls = int(stats.get("tables", 0) or 0)
+    hdgs = int(stats.get("headings", 0) or 0)
+    lsts = int(stats.get("lists", 0) or 0)
+    if tbls > 0:
+        parts.append(f"📊 جدول ({tbls})")
+    if hdgs > 0 or lsts > 0:
+        parts.append("📑 عناوين وقوائم")
+    return " • ".join(parts) if parts else "📄 عادي"
+
+
+# ==========================================
+# 4. MATRIX STAGE BADGES & VOLUNTEER FORMATTERS
 # ==========================================
 STAGE_DROPDOWN_LABELS_AR = {
     STATUS_TRANS_ASSIGNED: "🟠 إسناد للترجمة",
