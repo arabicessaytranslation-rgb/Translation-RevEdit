@@ -16,7 +16,7 @@ except ImportError:
     GENAI_AVAILABLE = False
 
 # ==========================================
-# 1. ENGINE CONSTANTS & MODEL FILTERING
+# 1. ENGINE CONSTANTS, DISCOVERY & QUARANTINE
 # ==========================================
 DOC_SEPARATOR = "--- Original English Document ---"
 
@@ -32,6 +32,9 @@ MAX_SINGLE_RETRIES = 2
 BASE_BACKOFF_SECONDS = 1.5
 MAX_BACKOFF_SECONDS = 10.0
 
+MODEL_DISCOVERY_TTL_SECONDS = 3600
+MODEL_QUARANTINE_TTL_SECONDS = 1800  # 30 minutes
+
 RETRYABLE_KEYWORDS = (
     "503", "500", "504", "high demand", "overloaded",
     "429", "timeout", "timed out", "quota", "resource_exhausted", "unavailable",
@@ -41,53 +44,55 @@ QUOTA_KEYWORDS = (
     "429", "quota", "resource_exhausted", "rate limit",
 )
 
+MODEL_UNAVAILABLE_KEYWORDS = (
+    "404",
+    "not found",
+    "model_not_found",
+    "deprecated",
+    "retired",
+    "no longer available",
+    "not supported",
+    "unsupported",
+    "response_schema",
+    "json schema",
+    "is not found for api version",
+    "does not exist",
+)
+
 EXCLUDED_MODEL_TAGS = (
     "omni", "image", "imagen", "tts", "live", "audio", "transcribe",
     "embed", "embedding", "lyria", "nano-banana", "veo", "preview",
     "exp", "thinking", "legacy", "robotics", "aqa", "vision", "gemma",
-    "learnlm", "computer-use", "deep-research",
+    "learnlm", "computer-use", "deep-research", "-001",
 )
 
-# Bulk pipeline: full Flash prioritized above Flash-Lite (Pro excluded to preserve bulk quota)
-PREFERRED_LIVE_ORDER = (
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-)
+_LEGACY_VERSION_TOKEN_RE = re.compile(r"(?:^|[-_])(?:1\.0|1\.5|2\.0)(?:$|[-_])")
+_MODEL_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
+_DATED_VARIANT_RE = re.compile(r"(?:-\d{3,}$|-\d{2}-\d{4}$|-\d{4}-\d{2}-\d{2}$)")
 
 FALLBACK_MODELS_DEFAULT = [
     "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
 ]
-
-# Admin-only translator: Pro models prioritized first, then full Flash, then Flash-Lite
-PREFERRED_ADMIN_LIVE_ORDER = (
-    "gemini-3.8-pro",
-    "gemini-3.5-pro",
-    "gemini-2.5-pro",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-4-hydrogen",
-    "gemini-2.0-flash",
-)
 
 FALLBACK_ADMIN_MODELS_DEFAULT = [
     "gemini-2.5-pro",
     "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 VALID_REVIEW_STATUSES = {"perfect", "minor_edits", "major_rewrite"}
+
+VALID_BLOCK_TYPES = {
+    "title",
+    "heading_1",
+    "heading_2",
+    "heading_3",
+    "bullet",
+    "numbered",
+    "table",
+    "paragraph",
+}
 
 _IRREGULAR_VERB_FORMS = {
     "make": ("make", "makes", "made", "making"),
@@ -117,9 +122,19 @@ _IRREGULAR_VERB_FORMS = {
 }
 
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
 
 _KEY_CURSOR_LOCK = threading.Lock()
 _KEY_CURSOR = 0
+_LAST_KNOWN_KEYS = []
+
+# Thread-safe timestamped discovery cache (ONLY stores successful, non-empty discoveries)
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_DISCOVERY_CACHE = {}
+
+# Thread-safe dead-model quarantine: model_name -> expiry_timestamp
+_QUARANTINE_LOCK = threading.Lock()
+_QUARANTINED_MODELS = {}
 
 safety_settings = []
 if GENAI_AVAILABLE:
@@ -147,7 +162,16 @@ CORE STANDARDS:
 3. Strict Accuracy & Completeness: Translate every single sentence, clause, negation, number, Step/Tradition reference, and nuance. NEVER summarize, condense, skip, or add ideas not in the English source.
 4. Gender & Pronoun Continuity: Follow the provided Article Brief and Read-Only Context to keep narrator gender, grammatical agreement, and pronouns consistent throughout. Never translate content inside <read_only_context>.
 5. Mandatory Glossary Enforcement: Whenever an English term matches the provided <glossary>, you MUST use the exact official Arabic equivalent given (adjusting only Arabic grammatical inflection/prefixes naturally, never replacing it with another synonym).
-6. Zero English Leakage: Translate all English clauses into Arabic. Keep Latin text only for unavoidable URLs, emails, or untranslatable proper acronyms."""
+6. Zero English Leakage: Translate all English clauses into Arabic. Keep Latin text only for unavoidable URLs, emails, or untranslatable proper acronyms.
+7. Clean Plain Text Formatting: NEVER wrap words in raw Markdown asterisks (** or *) or Markdown heading hashes (#). For titles/headings, translate concisely and naturally. For bullet or numbered items, do NOT prepend extra bullet symbols or numbers (formatting is applied automatically). For short inline lead-ins like "Take Full Responsibility: ...", keep the colon cleanly in Arabic ("تحمّل المسؤولية الكاملة: ...")."""
+
+TABLE_TRANSLATOR_SYSTEM_INSTRUCTION = """You are a senior English-to-Arabic translator specializing in 12-Step recovery literature tables.
+
+STRICT TABLE RULES:
+1. Preserve the EXACT row count, row_id ordering (0-based), and EXACT column count in every row.
+2. Translate every non-empty cell naturally into clear, warm Modern Standard Arabic following 12-Step recovery voice and the provided <glossary> and <article_brief>.
+3. Keep empty source cells empty (""). Never merge, split, or drop cells or rows.
+4. Keep cell text concise and clear for table display, without raw Markdown asterisks (** or *) or line breaks."""
 
 AUTO_POLISH_SYSTEM_INSTRUCTION = """You are an independent senior Arabic literary editor specializing in 12-Step recovery literature.
 You are performing Pass 2 (Quality Polish) on a Pass 1 Arabic draft alongside its English source.
@@ -157,16 +181,26 @@ YOUR AUDIT CHECKLIST FOR EVERY SEGMENT:
 2. Arabic Fluency & Idiom: Eliminate literal "translationese" (الترجمة الحرفية الركيكة), awkward calques, and stiff word order so the Arabic reads naturally and warmly.
 3. Gender & Pronoun Agreement: Verify verbs, adjectives, and pronouns match the Article Brief and Read-Only Context consistently.
 4. Strict Glossary Audit: Verify every term in <glossary> uses the exact official Arabic equivalent.
-5. Discipline Against Over-Editing: Do NOT summarize, omit concrete details, or add moralizing commentary. If a Pass 1 sentence is already accurate and natural, preserve it.
+5. Discipline Against Over-Editing: Do NOT summarize, omit concrete details, or add moralizing commentary. If a Pass 1 sentence is already accurate and natural, preserve it. Never insert raw Markdown asterisks (** or *).
 
 In 'audit_notes', briefly note any defect found in Arabic (or 'ممتازة دون تعديل' if none), then output the finalized text in 'polished_arabic'."""
+
+TABLE_POLISH_SYSTEM_INSTRUCTION = """You are an independent senior Arabic literary editor polishing a Pass 1 Arabic translation of a 12-Step recovery comparison table.
+
+AUDIT CHECKLIST:
+1. Preserve the EXACT row count, row_id indices, and EXACT column count in every row.
+2. Ensure column headers (row 0) and corresponding data cells read naturally, consistently, and idiomatically in Arabic.
+3. Verify strict <glossary> compliance, zero English leakage, and zero omissions.
+4. Never insert raw Markdown asterisks (** or *) or drop/merge cells.
+
+In 'audit_notes', summarize refinements in Arabic (or 'ممتازة دون تعديل'), then output the complete polished rows."""
 
 ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION = """You are a master Arabic literary editor performing a final publication-grade polish on an already accurate Arabic translation.
 
 YOUR GOALS:
 1. Elevate prose rhythm, cohesive Arabic connectors (الروابط العربية الأصيلة), and emotional resonance so the text reads as if originally written in warm, lucid Arabic.
 2. Preserve 100% of factual details, negations, numbers, speaker gender, and every exact term in <glossary> without summarizing or adding moralistic commentary.
-3. Avoid archaic or stiff wording (بلا تقعر أو تكلف). Keep the authentic fellowship spirit intact.
+3. Avoid archaic or stiff wording (بلا تقعر أو تكلف). Keep the authentic fellowship spirit intact. Never use raw Markdown asterisks (**).
 
 In 'audit_notes', summarize the stylistic refinements made in Arabic, then output the publication-ready Arabic in 'polished_arabic'."""
 
@@ -182,8 +216,17 @@ EDITORIAL CRITERIA:
    - 'perfect': Accurate, natural, glossary-compliant—keep original Arabic verbatim.
    - 'minor_edits': Real grammar, clarity, naturalness, or glossary fixes needed while core meaning holds.
    - 'major_rewrite': Missed core meaning, skipped sentences, wrong gender/negation, or severely literal phrasing.
-7. Completeness: NEVER summarize, condense, or omit any sentence.
+7. Completeness & Clean Text: NEVER summarize, condense, or omit any sentence. Never use raw Markdown asterisks (**).
 8. Reasoning Language: Write concise, helpful 'reasoning' in clear Arabic (referencing English terms where helpful). If 'perfect', briefly confirm accuracy."""
+
+TABLE_REVIEWER_SYSTEM_INSTRUCTION = """You are a senior bilingual literary editor reviewing a translated Arabic table from 12-Step recovery literature against its English source table.
+
+EDITORIAL CRITERIA:
+1. Preserve the EXACT row count, 0-based row_id indices, and EXACT column count for every row.
+2. Check every cell for meaning accuracy, natural Arabic wording, consistent terminology across columns, and strict <glossary> compliance.
+3. RESTRAINT RULE: If the existing Arabic table is already accurate, natural, and glossary-compliant, set status to 'perfect' and return the original Arabic cells verbatim.
+4. Set status to 'perfect', 'minor_edits', or 'major_rewrite' and write concise Arabic 'reasoning' describing any cell corrections made.
+5. Never use raw Markdown asterisks (**)."""
 
 # ==========================================
 # 3. STRUCTURED OUTPUT SCHEMAS
@@ -200,21 +243,52 @@ class ArticleBriefResult(BaseModel):
         description="Recurring names, relationships, or pronoun references to keep consistent"
     )
 
+
 class LeanTranslationResult(BaseModel):
     arabic_translation: str = Field(description="The finalized Arabic translation")
+
 
 class LeanTranslationBatchItem(BaseModel):
     id: int
     arabic_translation: str
 
+
 class LeanTranslationBatchResult(BaseModel):
     items: list[LeanTranslationBatchItem]
+
+
+class TableRowItem(BaseModel):
+    row_id: int = Field(description="0-based row index matching the source table")
+    cells: list[str] = Field(description="Arabic cell texts in the exact source column order")
+
+
+class TableTranslationResult(BaseModel):
+    rows: list[TableRowItem]
+
+
+class SingleTableRowResult(BaseModel):
+    cells: list[str] = Field(description="Translated Arabic cells for this row in exact column order")
+
+
+class TablePolishResult(BaseModel):
+    audit_notes: str = Field(
+        description="Brief Arabic summary of table polish improvements or 'ممتازة دون تعديل'"
+    )
+    rows: list[TableRowItem]
+
+
+class TableReviewResult(BaseModel):
+    status: str = Field(description="Must be 'perfect', 'minor_edits', or 'major_rewrite'")
+    rows: list[TableRowItem] = Field(description="Finalized Arabic table rows with exact dimensions")
+    reasoning: str = Field(description="Concise Arabic explanation of table edits and glossary checks")
+
 
 class PolishSingleResult(BaseModel):
     audit_notes: str = Field(
         description="Brief Arabic list of fixed issues (idioms, gender, omissions, glossary) or 'ممتازة دون تعديل'"
     )
     polished_arabic: str = Field(description="The final polished Arabic translation")
+
 
 class PolishBatchItem(BaseModel):
     id: int
@@ -223,13 +297,16 @@ class PolishBatchItem(BaseModel):
     )
     polished_arabic: str = Field(description="The final polished Arabic translation")
 
+
 class PolishBatchResult(BaseModel):
     items: list[PolishBatchItem]
+
 
 class ReviewResult(BaseModel):
     status: str = Field(description="Must be 'perfect', 'minor_edits', or 'major_rewrite'")
     suggested_arabic: str = Field(description="The finalized Arabic text")
     reasoning: str = Field(description="Concise Arabic explanation of changes based on semantics and glossary")
+
 
 class ReviewBatchItem(BaseModel):
     id: int
@@ -237,21 +314,39 @@ class ReviewBatchItem(BaseModel):
     suggested_arabic: str
     reasoning: str
 
+
 class ReviewBatchResult(BaseModel):
     items: list[ReviewBatchItem]
 
+
 # ==========================================
-# 4. API KEYS & FILTERED LIVE DISCOVERY
+# 4. API KEYS, DYNAMIC LIVE DISCOVERY & QUARANTINE
 # ==========================================
+def _get_secret_str(secret_name: str) -> str:
+    try:
+        return str(st.secrets.get(secret_name, "") or "").strip()
+    except Exception:
+        return ""
+
+
 def get_api_key_list():
-    keys = st.secrets.get("GEMINI_API_KEYS")
-    if isinstance(keys, str):
-        return [k.strip() for k in keys.split(",") if k.strip()]
-    if isinstance(keys, list):
-        return [str(k).strip() for k in keys if str(k).strip()]
-    if "GEMINI_API_KEY" in st.secrets and str(st.secrets["GEMINI_API_KEY"]).strip():
-        return [str(st.secrets["GEMINI_API_KEY"]).strip()]
-    return []
+    global _LAST_KNOWN_KEYS
+    try:
+        keys = st.secrets.get("GEMINI_API_KEYS")
+        if isinstance(keys, str):
+            parsed = [k.strip() for k in keys.split(",") if k.strip()]
+        elif isinstance(keys, list):
+            parsed = [str(k).strip() for k in keys if str(k).strip()]
+        elif "GEMINI_API_KEY" in st.secrets and str(st.secrets["GEMINI_API_KEY"]).strip():
+            parsed = [str(st.secrets["GEMINI_API_KEY"]).strip()]
+        else:
+            parsed = []
+        if parsed:
+            _LAST_KNOWN_KEYS = list(parsed)
+        return parsed
+    except Exception:
+        return list(_LAST_KNOWN_KEYS)
+
 
 def _get_next_api_key_threadsafe(api_keys=None):
     global _KEY_CURSOR
@@ -262,6 +357,7 @@ def _get_next_api_key_threadsafe(api_keys=None):
         chosen = keys[_KEY_CURSOR % len(keys)]
         _KEY_CURSOR = (_KEY_CURSOR + 1) % len(keys)
     return chosen
+
 
 def _pick_alternate_api_key(current_key: str, api_keys=None):
     """Returns a different API key when available (used when a key hits 429/quota)."""
@@ -274,6 +370,7 @@ def _pick_alternate_api_key(current_key: str, api_keys=None):
             return candidate
     return current_key
 
+
 def _make_client(api_key: str):
     try:
         return genai.Client(
@@ -283,117 +380,298 @@ def _make_client(api_key: str):
     except Exception:
         return genai.Client(api_key=api_key)
 
-def _is_eligible_text_model(name: str) -> bool:
-    low = name.lower()
+
+def _normalize_model_name(name: str) -> str:
+    return (name or "").replace("models/", "").strip()
+
+
+def _parse_model_version(name: str) -> tuple[int, int]:
+    match = _MODEL_VERSION_RE.search((name or "").lower())
+    if not match:
+        return (0, 0)
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return (major, minor)
+
+
+def _is_legacy_or_excluded(name: str) -> bool:
+    low = (name or "").lower().strip()
     if not low.startswith("gemini-"):
-        return False
+        return True
     if any(tag in low for tag in EXCLUDED_MODEL_TAGS):
+        return True
+    if _LEGACY_VERSION_TOKEN_RE.search(low):
+        return True
+    major, minor = _parse_model_version(low)
+    if major > 0 and (major, minor) < (2, 5):
+        return True
+    return False
+
+
+def _is_eligible_text_model(name: str) -> bool:
+    if _is_legacy_or_excluded(name):
         return False
+    low = name.lower()
     if "pro" in low or "neon" in low or "carbon" in low or "ultra" in low:
         return False
     return ("flash" in low) or ("hydrogen" in low)
 
+
 def _is_eligible_admin_text_model(name: str) -> bool:
     """Allows Pro models in addition to Flash/Hydrogen exclusively for Admin-only translator."""
+    if _is_legacy_or_excluded(name):
+        return False
     low = name.lower()
-    if not low.startswith("gemini-"):
-        return False
-    if any(tag in low for tag in EXCLUDED_MODEL_TAGS):
-        return False
     if "neon" in low or "carbon" in low or "ultra" in low:
         return False
     return ("pro" in low) or ("flash" in low) or ("hydrogen" in low)
 
-@st.cache_resource(ttl=3600)
-def _discover_live_models_cached():
-    secret_model = str(st.secrets.get("ACTIVE_MODEL", "")).strip()
+
+def _rank_discovered_models(discovered, is_admin: bool = False):
+    """Dynamic semantic-version ranking so newer live Flash/Pro models automatically rank first."""
+    unique_names = list(dict.fromkeys(discovered))
+
+    def _sort_key(model_name: str):
+        low = model_name.lower()
+        major, minor = _parse_model_version(low)
+        is_dated = 1 if _DATED_VARIANT_RE.search(low) else 0
+        if is_admin and "pro" in low:
+            tier = 4
+        elif "flash" in low and "lite" not in low:
+            tier = 3
+        elif "flash" in low and "lite" in low:
+            tier = 2
+        else:
+            tier = 1
+        return (tier, major, minor, -is_dated, low)
+
+    return sorted(unique_names, key=_sort_key, reverse=True)
+
+
+def _is_model_quarantined(model_name: str) -> bool:
+    clean = _normalize_model_name(model_name)
+    if not clean:
+        return False
+    now = time.time()
+    with _QUARANTINE_LOCK:
+        exp = _QUARANTINED_MODELS.get(clean)
+        if exp is None:
+            return False
+        if now >= exp:
+            del _QUARANTINED_MODELS[clean]
+            return False
+        return True
+
+
+def _quarantine_model(model_name: str, ttl_seconds: int = MODEL_QUARANTINE_TTL_SECONDS):
+    clean = _normalize_model_name(model_name)
+    if not clean:
+        return
+    with _QUARANTINE_LOCK:
+        _QUARANTINED_MODELS[clean] = time.time() + max(60, int(ttl_seconds))
+
+
+def _filter_healthy_models(models):
+    return [m for m in (models or []) if m and not _is_model_quarantined(m)]
+
+
+def _is_admin_model_list(models) -> bool:
+    return any("pro" in str(m or "").lower() for m in (models or []))
+
+
+def _discover_models_live(is_admin: bool = False, force_refresh: bool = False):
+    """
+    Thread-safe timestamped live model discovery:
+    - Iterates through ALL API keys until client.models.list() succeeds.
+    - NEVER caches failed or empty discoveries.
+    - Validates secret overrides against live discovered models and quarantine state.
+    - Dynamically ranks by semantic version tuple (major, minor).
+    """
+    cache_key = "admin" if is_admin else "bulk"
+    secret_key_name = "ADMIN_ACTIVE_MODEL" if is_admin else "ACTIVE_MODEL"
+    secret_model = _normalize_model_name(_get_secret_str(secret_key_name))
+    eligibility_fn = _is_eligible_admin_text_model if is_admin else _is_eligible_text_model
+    fallback_defaults = FALLBACK_ADMIN_MODELS_DEFAULT if is_admin else FALLBACK_MODELS_DEFAULT
+
+    if not force_refresh:
+        with _MODEL_CACHE_LOCK:
+            cached = _MODEL_DISCOVERY_CACHE.get(cache_key)
+            if cached and cached.get("models") and (time.time() - cached.get("ts", 0.0)) < MODEL_DISCOVERY_TTL_SECONDS:
+                discovered_set = cached.get("discovered_set", set())
+                ordered = list(cached["models"])
+                if secret_model and secret_model in discovered_set and not _is_model_quarantined(secret_model):
+                    ordered = [secret_model] + [m for m in ordered if m != secret_model]
+                healthy = _filter_healthy_models(ordered)
+                if healthy:
+                    return healthy
+
     discovered = []
     keys = get_api_key_list()
-
     if GENAI_AVAILABLE and keys:
-        try:
-            client = _make_client(keys[0])
-            for m in client.models.list():
-                clean_name = (getattr(m, "name", "") or "").replace("models/", "").strip()
-                supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-                if supported and not any("generateContent" in str(a) for a in supported):
-                    continue
-                if clean_name and _is_eligible_text_model(clean_name):
-                    discovered.append(clean_name)
-        except Exception:
-            pass
+        for k in keys:
+            if not k:
+                continue
+            try:
+                client = _make_client(k)
+                found_for_key = []
+                for m in client.models.list():
+                    clean_name = _normalize_model_name(getattr(m, "name", "") or "")
+                    supported = (
+                        getattr(m, "supported_actions", None)
+                        or getattr(m, "supported_generation_methods", None)
+                        or []
+                    )
+                    if supported and not any("generateContent" in str(a) for a in supported):
+                        continue
+                    if clean_name and eligibility_fn(clean_name):
+                        found_for_key.append(clean_name)
+                if found_for_key:
+                    discovered = found_for_key
+                    break
+            except Exception:
+                continue
 
-    ordered = []
-    if secret_model and secret_model not in ordered:
-        ordered.append(secret_model)
+    if discovered:
+        ranked = _rank_discovered_models(discovered, is_admin=is_admin)
+        discovered_set = set(discovered)
+        with _MODEL_CACHE_LOCK:
+            _MODEL_DISCOVERY_CACHE[cache_key] = {
+                "models": list(ranked),
+                "discovered_set": discovered_set,
+                "ts": time.time(),
+            }
+        ordered = list(ranked)
+        if secret_model and secret_model in discovered_set and not _is_model_quarantined(secret_model):
+            ordered = [secret_model] + [m for m in ordered if m != secret_model]
+        healthy = _filter_healthy_models(ordered)
+        return healthy if healthy else ordered
 
-    discovered_set = set(discovered)
-    for pref in PREFERRED_LIVE_ORDER:
-        if pref in discovered_set and pref not in ordered:
-            ordered.append(pref)
+    # Failed/empty discovery is NEVER cached
+    healthy_fallback = _filter_healthy_models(list(fallback_defaults))
+    return healthy_fallback if healthy_fallback else list(fallback_defaults)
 
-    remaining = [m for m in discovered_set if m not in ordered]
-    non_lite = sorted([m for m in remaining if "lite" not in m.lower()], reverse=True)
-    lite_only = sorted([m for m in remaining if "lite" in m.lower()], reverse=True)
-    ordered.extend(non_lite + lite_only)
-
-    if not ordered:
-        ordered = list(FALLBACK_MODELS_DEFAULT)
-
-    return ordered
-
-@st.cache_resource(ttl=3600)
-def _discover_admin_live_models_cached():
-    admin_secret_model = str(st.secrets.get("ADMIN_ACTIVE_MODEL", "")).strip()
-    discovered = []
-    keys = get_api_key_list()
-
-    if GENAI_AVAILABLE and keys:
-        try:
-            client = _make_client(keys[0])
-            for m in client.models.list():
-                clean_name = (getattr(m, "name", "") or "").replace("models/", "").strip()
-                supported = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
-                if supported and not any("generateContent" in str(a) for a in supported):
-                    continue
-                if clean_name and _is_eligible_admin_text_model(clean_name):
-                    discovered.append(clean_name)
-        except Exception:
-            pass
-
-    ordered = []
-    if admin_secret_model and admin_secret_model not in ordered:
-        ordered.append(admin_secret_model)
-
-    discovered_set = set(discovered)
-    for pref in PREFERRED_ADMIN_LIVE_ORDER:
-        if pref in discovered_set and pref not in ordered:
-            ordered.append(pref)
-
-    remaining = [m for m in discovered_set if m not in ordered]
-    pro_models = sorted([m for m in remaining if "pro" in m.lower()], reverse=True)
-    flash_full = sorted([m for m in remaining if "pro" not in m.lower() and "lite" not in m.lower()], reverse=True)
-    flash_lite = sorted([m for m in remaining if "lite" in m.lower()], reverse=True)
-    ordered.extend(pro_models + flash_full + flash_lite)
-
-    if not ordered:
-        ordered = list(FALLBACK_ADMIN_MODELS_DEFAULT)
-
-    return ordered
 
 def get_filtered_live_models(force_refresh: bool = False):
-    if force_refresh:
-        _discover_live_models_cached.clear()
-    return list(_discover_live_models_cached())
+    return list(_discover_models_live(is_admin=False, force_refresh=force_refresh))
+
 
 def get_admin_best_models(force_refresh: bool = False):
-    if force_refresh:
-        _discover_admin_live_models_cached.clear()
-    return list(_discover_admin_live_models_cached())
+    return list(_discover_models_live(is_admin=True, force_refresh=force_refresh))
+
 
 # ==========================================
-# 5. MICRO-GLOSSARY, QUALITY GUARDS & ALIGNMENT
+# 5. BLOCK/TABLE HELPERS, MICRO-GLOSSARY & ALIGNMENT
 # ==========================================
+def _clean_cell_text(val) -> str:
+    return re.sub(r"\s*\r?\n+\s*", " ", str(val or "")).strip()
+
+
+def _strip_markdown_bold(text: str) -> str:
+    """Removes stray **...** Markdown wrappers so volunteers never see raw asterisks."""
+    if not text or "**" not in text:
+        return text or ""
+    return _MD_BOLD_RE.sub(r"\1", text)
+
+
+def _clean_output_text(text: str) -> str:
+    return _strip_markdown_bold(str(text or "")).strip()
+
+
+def mirror_table_rows_to_text(rows) -> str:
+    """Mirrors a 2D Arabic table array into readable pipe-delimited text for Sheets/lock checks."""
+    if not rows or not isinstance(rows, list):
+        return ""
+    lines = []
+    for row in rows:
+        if isinstance(row, list):
+            cells = [_clean_cell_text(c) for c in row]
+            lines.append(" | ".join(cells))
+        else:
+            lines.append(_clean_cell_text(row))
+    return "\n".join(lines).strip()
+
+
+def _normalize_block_type(block) -> str:
+    if isinstance(block, dict):
+        bt = str(block.get("block_type") or "paragraph").strip().lower()
+        return bt if bt in VALID_BLOCK_TYPES else "paragraph"
+    return "paragraph"
+
+
+def _block_has_arabic(block) -> bool:
+    if not isinstance(block, dict):
+        return bool(re.search(r"[\u0600-\u06FF]", str(block or "")))
+    if re.search(r"[\u0600-\u06FF]", str(block.get("text", ""))):
+        return True
+    for row in block.get("table_rows") or []:
+        if isinstance(row, list):
+            for cell in row:
+                if re.search(r"[\u0600-\u06FF]", str(cell or "")):
+                    return True
+    return False
+
+
+def _segment_has_arabic(seg) -> bool:
+    if not isinstance(seg, dict):
+        return False
+    if re.search(r"[\u0600-\u06FF]", str(seg.get("user_arabic", ""))):
+        return True
+    if _normalize_block_type(seg) == "table":
+        for row in seg.get("user_table_rows") or []:
+            if isinstance(row, list):
+                for cell in row:
+                    if re.search(r"[\u0600-\u06FF]", str(cell or "")):
+                        return True
+    return False
+
+
+def _table_rows_shape_valid(src_rows, ar_rows) -> bool:
+    if not isinstance(src_rows, list) or not isinstance(ar_rows, list):
+        return False
+    if len(ar_rows) != len(src_rows) or not src_rows:
+        return False
+    for s_row, a_row in zip(src_rows, ar_rows):
+        if not isinstance(s_row, list) or not isinstance(a_row, list):
+            return False
+        if len(a_row) != len(s_row):
+            return False
+    return True
+
+
+def _cell_is_complete(en_cell: str, ar_cell: str) -> bool:
+    en_s = _clean_cell_text(en_cell)
+    ar_s = _clean_cell_text(ar_cell)
+    if not en_s or en_s == "[MISSING ENGLISH SOURCE]":
+        return True
+    if re.search(r"[a-zA-Z]", en_s):
+        return bool(re.search(r"[\u0600-\u06FF]", ar_s))
+    return bool(ar_s)
+
+
+def _table_rows_all_complete(src_rows, ar_rows) -> bool:
+    if not _table_rows_shape_valid(src_rows, ar_rows):
+        return False
+    for s_row, a_row in zip(src_rows, ar_rows):
+        for en_c, ar_c in zip(s_row, a_row):
+            if not _cell_is_complete(en_c, ar_c):
+                return False
+    return True
+
+
+def _fit_table_rows_to_shape(src_rows, cand_rows):
+    """Best-effort alignment of an existing 2D array to match src_rows dimensions."""
+    out = []
+    cand_rows = cand_rows if isinstance(cand_rows, list) else []
+    for r_idx, s_row in enumerate(src_rows or []):
+        c_row = cand_rows[r_idx] if r_idx < len(cand_rows) and isinstance(cand_rows[r_idx], list) else []
+        fitted_row = []
+        for c_idx in range(len(s_row)):
+            val = _clean_output_text(_clean_cell_text(c_row[c_idx])) if c_idx < len(c_row) else ""
+            fitted_row.append(val)
+        out.append(fitted_row)
+    return out
+
+
 def _word_inflection_pattern(word: str) -> str:
     w = word.strip().lower()
     if not w:
@@ -409,6 +687,7 @@ def _word_inflection_pattern(word: str) -> str:
         return rf"{stem}(?:e|es|ed|ing|e's)"
     return rf"{re.escape(w)}(?:s|es|ed|ing|'s)?"
 
+
 def _term_in_text(en_term: str, text_lower: str) -> bool:
     t = en_term.strip().lower()
     if not t:
@@ -422,11 +701,13 @@ def _term_in_text(en_term: str, text_lower: str) -> bool:
         pattern = rf"(?<!\w){joined_parts}(?!\w)"
     return bool(re.search(pattern, text_lower))
 
+
 def filter_glossary_pairs(text: str, glossary_pairs):
     if not text or not glossary_pairs:
         return []
     text_lower = text.lower()
     return [(en, ar) for en, ar in glossary_pairs if _term_in_text(en, text_lower)]
+
 
 def format_micro_glossary(text: str, glossary_pairs) -> str:
     matched = filter_glossary_pairs(text, glossary_pairs)
@@ -434,11 +715,13 @@ def format_micro_glossary(text: str, glossary_pairs) -> str:
         return "None for this excerpt."
     return "\n".join([f"- {en} -> {ar}" for en, ar in matched])
 
+
 def compute_local_glossary_notes(english_text: str, glossary_pairs) -> str:
     matched = filter_glossary_pairs(english_text, glossary_pairs)
     if not matched:
         return "None"
     return " | ".join([f"{en} -> {ar}" for en, ar in matched])
+
 
 def _normalize_arabic_for_match(text: str) -> str:
     if not text:
@@ -447,6 +730,7 @@ def _normalize_arabic_for_match(text: str) -> str:
     s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
     s = s.replace("ة", "ه").replace("ى", "ي")
     return s
+
 
 def _arabic_glossary_term_present(glossary_ar: str, arabic_text: str) -> bool:
     """Checks whether any valid variant of a glossary Arabic term appears in the translation."""
@@ -474,6 +758,7 @@ def _arabic_glossary_term_present(glossary_ar: str, arabic_text: str) -> bool:
             return True
     return False
 
+
 def _find_missing_glossary_terms(english_text: str, arabic_text: str, glossary_pairs):
     matched = filter_glossary_pairs(english_text, glossary_pairs)
     if not matched or not arabic_text:
@@ -483,6 +768,7 @@ def _find_missing_glossary_terms(english_text: str, arabic_text: str, glossary_p
         for en, ar in matched
         if re.search(r"[\u0600-\u06FF]", str(ar)) and not _arabic_glossary_term_present(ar, arabic_text)
     ]
+
 
 def _looks_truncated(english_text: str, arabic_text: str) -> bool:
     """Length-ratio guard: flags English paragraphs whose Arabic translation looks summarized."""
@@ -494,6 +780,7 @@ def _looks_truncated(english_text: str, arabic_text: str) -> bool:
         return ar_words < int(en_words * 0.45)
     return ar_words < int(en_words * 0.35)
 
+
 def _has_english_leakage(english_text: str, arabic_text: str) -> bool:
     """Flags untranslated English clauses (3+ consecutive Latin words) left inside Arabic text."""
     en_words = len(re.findall(r"[a-zA-Z]+", english_text or ""))
@@ -502,6 +789,7 @@ def _has_english_leakage(english_text: str, arabic_text: str) -> bool:
     cleaned = re.sub(r"https?://\S+|www\.\S+|\S+@\S+", " ", arabic_text)
     runs = re.findall(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}", cleaned)
     return any(len(re.sub(r"\s+", "", r)) >= 12 for r in runs)
+
 
 def _pass2_over_condensed(english_text: str, pass1_ar: str, pass2_ar: str) -> bool:
     """Protects against Pass 2/3 accidentally shrinking a solid draft."""
@@ -513,6 +801,7 @@ def _pass2_over_condensed(english_text: str, pass1_ar: str, pass2_ar: str) -> bo
     if p1_words == 0:
         return False
     return p2_words < int(p1_words * 0.72)
+
 
 def _inspect_translation_issues(english_text: str, arabic_text: str, glossary_pairs) -> list[str]:
     """Returns a list of concrete quality defects found in a translated segment."""
@@ -533,6 +822,7 @@ def _inspect_translation_issues(english_text: str, arabic_text: str, glossary_pa
         issues.append(f"mandatory_glossary_missed: '{en_t}' MUST use '{ar_t}'")
     return issues
 
+
 def _extract_tail_context(text: str, max_words: int = 55) -> str:
     cleaned = re.sub(r"\s+", " ", (text or "")).strip()
     if not cleaned:
@@ -543,6 +833,7 @@ def _extract_tail_context(text: str, max_words: int = 55) -> str:
     if len(words) > max_words:
         return " ".join(words[-max_words:])
     return tail
+
 
 def _build_batch_read_only_context(batches, batch_idx: int, text_getter, prev_arabic_tail: str = "") -> str:
     """Builds a compact read-only continuity block from paragraph 1 and the previous batch tail."""
@@ -562,33 +853,44 @@ def _build_batch_read_only_context(batches, batch_idx: int, text_getter, prev_ar
             parts.append(f"Immediately Preceding Arabic Translation (for tone/gender continuity): {prev_arabic_tail}")
     return "\n".join(parts)
 
+
 def is_segment_complete(seg) -> bool:
     if not isinstance(seg, dict):
         return False
+    if seg.get("glossary_notes") == "⚠ Error" or seg.get("reasoning") == "⚠ Error":
+        return False
+
+    btype = _normalize_block_type(seg)
+    if btype == "table":
+        src_rows = seg.get("table_rows") or []
+        ar_rows = seg.get("user_table_rows") or []
+        if src_rows:
+            return _table_rows_all_complete(src_rows, ar_rows)
+        # Fallback if legacy/malformed table lacks table_rows
+        ar = str(seg.get("user_arabic", "")).strip()
+        return bool(ar and re.search(r"[\u0600-\u06FF]", ar))
+
     ar = str(seg.get("user_arabic", "")).strip()
     if not ar:
-        return False
-    if seg.get("glossary_notes") == "⚠ Error" or seg.get("reasoning") == "⚠ Error":
         return False
     eng = str(seg.get("english", "")).strip()
     if eng and eng != "[MISSING ENGLISH SOURCE]" and re.search(r"[a-zA-Z]", eng):
         return bool(re.search(r"[\u0600-\u06FF]", ar))
     return True
 
+
 def summarize_segments(segments):
     if not segments:
         return "empty", 0, 0
     total = len(segments)
     done = sum(1 for s in segments if is_segment_complete(s))
-    has_any_arabic = any(
-        re.search(r"[\u0600-\u06FF]", str(s.get("user_arabic", "")))
-        for s in segments if isinstance(s, dict)
-    )
+    has_any_arabic = any(_segment_has_arabic(s) for s in segments if isinstance(s, dict))
     if done == total and has_any_arabic:
         return "ready", done, total
     if done > 0 and has_any_arabic:
         return "partial", done, total
     return "empty", done, total
+
 
 def build_word_budget_batches(items, text_getter, max_words=TARGET_TRANS_WORDS, max_items=MAX_TRANS_PARAS):
     batches, current_batch, current_words = [], [], 0
@@ -605,76 +907,203 @@ def build_word_budget_batches(items, text_getter, max_words=TARGET_TRANS_WORDS, 
         batches.append(current_batch)
     return batches
 
+
+def _split_blocks_by_tables(blocks):
+    """Splits a sequence of blocks into alternating (non_table_chunk, table_block) groups."""
+    chunks = []
+    tables = []
+    cur_chunk = []
+    for b in blocks:
+        if _normalize_block_type(b) == "table":
+            chunks.append(cur_chunk)
+            tables.append(b)
+            cur_chunk = []
+        else:
+            cur_chunk.append(b)
+    chunks.append(cur_chunk)
+    return chunks, tables
+
+
+def _make_aligned_entry(seg_id: int, en_p, ar_p):
+    btype = _normalize_block_type(en_p) if en_p else _normalize_block_type(ar_p)
+    entry = {
+        "id": seg_id,
+        "block_type": btype,
+        "english": (en_p.get("text") if en_p else "[MISSING ENGLISH SOURCE]") or "[MISSING ENGLISH SOURCE]",
+        "arabic": (ar_p.get("text") if ar_p else "[MISSING ARABIC TRANSLATION]") or "[MISSING ARABIC TRANSLATION]",
+    }
+    if btype == "table":
+        src_rows = (en_p.get("table_rows") if en_p else None) or []
+        ar_rows = (ar_p.get("table_rows") if ar_p else None) or []
+        num_rows = len(src_rows) if src_rows else len(ar_rows)
+        num_cols = max((len(r) for r in (src_rows or ar_rows)), default=0)
+        entry["table_rows"] = src_rows
+        entry["arabic_table_rows"] = ar_rows
+        entry["num_rows"] = num_rows
+        entry["num_cols"] = num_cols
+        entry["has_merged_cells"] = bool(
+            (en_p.get("has_merged_cells") if en_p else False)
+            or (ar_p.get("has_merged_cells") if ar_p else False)
+        )
+        if ar_rows:
+            entry["arabic"] = mirror_table_rows_to_text(ar_rows)
+        if src_rows:
+            entry["english"] = mirror_table_rows_to_text(src_rows)
+    return entry
+
+
 def smart_align(paras):
-    """Aligns Arabic and English paragraphs cleanly using the fixed separator when present."""
+    """
+    Aligns Arabic blocks above DOC_SEPARATOR with English blocks below DOC_SEPARATOR
+    by block type so tables always snap to tables without shifting trailing paragraphs.
+    """
     sep_idx = next(
-        (idx for idx, p in enumerate(paras) if DOC_SEPARATOR in p.get("text", "")),
+        (idx for idx, p in enumerate(paras) if DOC_SEPARATOR in str(p.get("text", ""))),
         None,
     )
-    arabic_paras, english_paras = [], []
+    arabic_blocks, english_blocks = [], []
 
     if sep_idx is not None:
-        arabic_paras = [p for p in paras[:sep_idx] if p.get("text", "").strip()]
-        english_paras = [p for p in paras[sep_idx + 1 :] if p.get("text", "").strip()]
+        arabic_blocks = [
+            p for p in paras[:sep_idx]
+            if str(p.get("text", "")).strip() or p.get("table_rows")
+        ]
+        english_blocks = [
+            p for p in paras[sep_idx + 1 :]
+            if str(p.get("text", "")).strip() or p.get("table_rows")
+        ]
     else:
         for p in paras:
-            text = p.get("text", "").strip()
-            if not text or text.startswith("--- Original"):
+            text = str(p.get("text", "")).strip()
+            has_rows = bool(p.get("table_rows"))
+            if (not text and not has_rows) or text.startswith("--- Original"):
                 continue
-            if re.search(r"[\u0600-\u06FF]", text):
-                arabic_paras.append(p)
+            if _block_has_arabic(p):
+                arabic_blocks.append(p)
             else:
-                english_paras.append(p)
+                english_blocks.append(p)
+
+    ar_chunks, ar_tables = _split_blocks_by_tables(arabic_blocks)
+    en_chunks, en_tables = _split_blocks_by_tables(english_blocks)
 
     segments = []
-    for i in range(max(len(arabic_paras), len(english_paras))):
-        ar_p = arabic_paras[i] if i < len(arabic_paras) else None
-        en_p = english_paras[i] if i < len(english_paras) else None
-        segments.append({
-            "id": i + 1,
-            "english": en_p.get("text") if en_p else "[MISSING ENGLISH SOURCE]",
-            "arabic": ar_p.get("text") if ar_p else "[MISSING ARABIC TRANSLATION]",
-        })
+    seg_id = 1
+
+    if len(ar_tables) == len(en_tables):
+        # Clean table-anchored alignment: every table aligns with its twin, chunks between align independently
+        for idx in range(len(en_chunks)):
+            a_chunk = ar_chunks[idx]
+            e_chunk = en_chunks[idx]
+            for j in range(max(len(a_chunk), len(e_chunk))):
+                ar_p = a_chunk[j] if j < len(a_chunk) else None
+                en_p = e_chunk[j] if j < len(e_chunk) else None
+                segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
+                seg_id += 1
+            if idx < len(en_tables):
+                segments.append(_make_aligned_entry(seg_id, en_tables[idx], ar_tables[idx]))
+                seg_id += 1
+        return segments
+
+    # Mismatched table counts (e.g., Arabic pushed as bullets while English has a native table)
+    # Match narrative non-table blocks cleanly and pair any tables by order without shifting narrative blocks
+    flat_ar_non_tables = [b for ch in ar_chunks for b in ch]
+    ar_non_tbl_cursor = 0
+    ar_tbl_cursor = 0
+
+    for en_b in english_blocks:
+        if _normalize_block_type(en_b) == "table":
+            ar_t = ar_tables[ar_tbl_cursor] if ar_tbl_cursor < len(ar_tables) else None
+            if ar_t is not None:
+                ar_tbl_cursor += 1
+            segments.append(_make_aligned_entry(seg_id, en_b, ar_t))
+            seg_id += 1
+        else:
+            ar_p = flat_ar_non_tables[ar_non_tbl_cursor] if ar_non_tbl_cursor < len(flat_ar_non_tables) else None
+            if ar_p is not None:
+                ar_non_tbl_cursor += 1
+            segments.append(_make_aligned_entry(seg_id, en_b, ar_p))
+            seg_id += 1
+
+    # Preserve any remaining extra Arabic blocks/tables
+    while ar_non_tbl_cursor < len(flat_ar_non_tables):
+        segments.append(_make_aligned_entry(seg_id, None, flat_ar_non_tables[ar_non_tbl_cursor]))
+        ar_non_tbl_cursor += 1
+        seg_id += 1
+    while ar_tbl_cursor < len(ar_tables):
+        segments.append(_make_aligned_entry(seg_id, None, ar_tables[ar_tbl_cursor]))
+        ar_tbl_cursor += 1
+        seg_id += 1
+
     return segments
 
+
 def import_existing_drive_translation(paras, glossary_pairs):
-    """Imports a Google Doc that already has Arabic text inside Drive without calling AI."""
+    """Imports a Google Doc that already has Arabic text/tables inside Drive without calling AI."""
     aligned = smart_align(paras)
     imported = []
     for seg in aligned:
+        btype = _normalize_block_type(seg)
+        eng_txt = seg.get("english", "")
         ar_txt = seg.get("arabic", "")
         if ar_txt == "[MISSING ARABIC TRANSLATION]":
             ar_txt = ""
-        eng_txt = seg.get("english", "")
-        imported.append({
+
+        item = {
             "id": seg["id"],
+            "block_type": btype,
             "english": eng_txt,
             "arabic_translation": ar_txt,
             "glossary_notes": compute_local_glossary_notes(eng_txt, glossary_pairs),
             "user_arabic": ar_txt,
             "is_approved": False,
-        })
+        }
+        if btype == "table":
+            src_rows = seg.get("table_rows") or []
+            ar_rows = seg.get("arabic_table_rows") or []
+            fitted_ar = _fit_table_rows_to_shape(src_rows, ar_rows) if src_rows else ar_rows
+            mirrored = mirror_table_rows_to_text(fitted_ar)
+            item.update({
+                "table_rows": src_rows,
+                "arabic_table_rows": fitted_ar,
+                "user_table_rows": [list(r) for r in fitted_ar],
+                "num_rows": seg.get("num_rows", len(src_rows)),
+                "num_cols": seg.get("num_cols", max((len(r) for r in src_rows), default=0)),
+                "has_merged_cells": bool(seg.get("has_merged_cells", False)),
+                "arabic_translation": mirrored,
+                "user_arabic": mirrored,
+            })
+        imported.append(item)
     return imported
 
+
 # ==========================================
-# 6. CORE GEMINI CALLER (THREAD-SAFE, SYSTEM INSTRUCTION, NO THINKING OVERRIDES)
+# 6. CORE GEMINI CALLER (AUTO-QUARANTINE & SEAMLESS LIVE RECOVERY)
 # ==========================================
 def _is_retryable(err_str: str) -> bool:
-    low = err_str.lower()
+    low = (err_str or "").lower()
     return any(kw in low for kw in RETRYABLE_KEYWORDS)
 
+
 def _is_quota_error(err_str: str) -> bool:
-    low = err_str.lower()
+    low = (err_str or "").lower()
     return any(kw in low for kw in QUOTA_KEYWORDS)
+
+
+def _is_model_unavailable_error(err_str: str) -> bool:
+    low = (err_str or "").lower()
+    return any(kw in low for kw in MODEL_UNAVAILABLE_KEYWORDS)
+
 
 def _backoff_sleep(attempt: int):
     time.sleep(min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_BACKOFF_SECONDS))
+
 
 def _record_error(msg: str, error_sink=None):
     if error_sink is not None:
         error_sink.append(msg)
 
-def _call_gemini(
+
+def _invoke_gemini_once(
     model_name: str,
     prompt: str,
     schema_type,
@@ -682,8 +1111,6 @@ def _call_gemini(
     system_instruction: str = None,
     temperature: float = 0.1,
 ):
-    if not GENAI_AVAILABLE or not api_key:
-        raise ValueError("Google GenAI SDK missing or no Gemini API key configured.")
     client = _make_client(api_key)
     cfg_kwargs = {
         "response_mime_type": "application/json",
@@ -704,12 +1131,121 @@ def _call_gemini(
         raise ValueError("Model returned non-object JSON payload.")
     return parsed
 
+
+def _call_gemini(
+    model_name: str,
+    prompt: str,
+    schema_type,
+    api_key: str,
+    system_instruction: str = None,
+    temperature: float = 0.1,
+    is_admin_pool: bool = False,
+    used_model_out=None,
+    error_sink=None,
+):
+    """
+    Calls Gemini with automatic dead-model quarantine and seamless live recovery:
+    If model_name is deprecated/404/retired/unsupported, immediately quarantines it
+    across all threads, force-refreshes live model discovery once, and retries on
+    the next healthy live model within the same execution.
+    """
+    if not GENAI_AVAILABLE or not api_key:
+        raise ValueError("Google GenAI SDK missing or no Gemini API key configured.")
+
+    clean_model = _normalize_model_name(model_name)
+    tried = set()
+    active_key = api_key
+    last_exc = None
+
+    # First attempt: requested model (unless already quarantined by another thread)
+    if clean_model and not _is_model_quarantined(clean_model):
+        tried.add(clean_model)
+        try:
+            parsed = _invoke_gemini_once(
+                clean_model,
+                prompt,
+                schema_type,
+                api_key=active_key,
+                system_instruction=system_instruction,
+                temperature=temperature,
+            )
+            if isinstance(used_model_out, list):
+                used_model_out.append(clean_model)
+            return parsed
+        except Exception as e:
+            last_exc = e
+            err_s = str(e)
+            if not _is_model_unavailable_error(err_s):
+                raise
+            _quarantine_model(clean_model)
+            _record_error(f"[Quarantined:{clean_model}] {err_s}", error_sink)
+    else:
+        tried.add(clean_model)
+
+    # Seamless auto-recovery: force-refresh live model cache once & retry on healthy models
+    refreshed_models = _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    for cand in refreshed_models:
+        cand_clean = _normalize_model_name(cand)
+        if not cand_clean or cand_clean in tried or _is_model_quarantined(cand_clean):
+            continue
+        tried.add(cand_clean)
+        try:
+            parsed = _invoke_gemini_once(
+                cand_clean,
+                prompt,
+                schema_type,
+                api_key=active_key,
+                system_instruction=system_instruction,
+                temperature=temperature,
+            )
+            if isinstance(used_model_out, list):
+                used_model_out.append(cand_clean)
+            return parsed
+        except Exception as rec_err:
+            last_exc = rec_err
+            rec_s = str(rec_err)
+            if _is_model_unavailable_error(rec_s):
+                _quarantine_model(cand_clean)
+                _record_error(f"[Quarantined:{cand_clean}] {rec_s}", error_sink)
+                continue
+            if _is_quota_error(rec_s):
+                alt_key = _pick_alternate_api_key(active_key)
+                if alt_key and alt_key != active_key:
+                    active_key = alt_key
+                    try:
+                        parsed = _invoke_gemini_once(
+                            cand_clean,
+                            prompt,
+                            schema_type,
+                            api_key=active_key,
+                            system_instruction=system_instruction,
+                            temperature=temperature,
+                        )
+                        if isinstance(used_model_out, list):
+                            used_model_out.append(cand_clean)
+                        return parsed
+                    except Exception as retry_err:
+                        last_exc = retry_err
+                        if _is_model_unavailable_error(str(retry_err)):
+                            _quarantine_model(cand_clean)
+                            continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"No healthy Gemini models available after quarantining '{clean_model}'.")
+
+
 # ==========================================
 # 7. STAGE 0: ARTICLE CONTINUITY BRIEF
 # ==========================================
 def extract_article_brief(english_paragraphs, models=None, api_key=None, error_sink=None) -> str:
     """Runs one lightweight call over the opening ~350 words to lock in speaker gender & tone."""
-    cleaned = [str(p).strip() for p in (english_paragraphs or []) if str(p).strip() and str(p).strip() != "[MISSING ENGLISH SOURCE]"]
+    cleaned = [
+        str(p).strip()
+        for p in (english_paragraphs or [])
+        if str(p).strip() and str(p).strip() != "[MISSING ENGLISH SOURCE]"
+    ]
     if not cleaned:
         return ""
 
@@ -723,6 +1259,7 @@ def extract_article_brief(english_paragraphs, models=None, api_key=None, error_s
 
     excerpt = " ".join(sample_words[:380])
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     chosen_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not chosen_key:
         return ""
@@ -735,6 +1272,8 @@ def extract_article_brief(english_paragraphs, models=None, api_key=None, error_s
 
     active_key = chosen_key
     for model_name in models[:3]:
+        if _is_model_quarantined(model_name):
+            continue
         try:
             parsed = _call_gemini(
                 model_name,
@@ -743,6 +1282,8 @@ def extract_article_brief(english_paragraphs, models=None, api_key=None, error_s
                 api_key=active_key,
                 system_instruction=BRIEF_SYSTEM_INSTRUCTION,
                 temperature=0.0,
+                is_admin_pool=is_admin_pool,
+                error_sink=error_sink,
             )
             gender = str(parsed.get("narrator_gender", "neutral_or_impersonal")).strip()
             perspective = str(parsed.get("speaker_perspective", "")).strip()
@@ -761,6 +1302,7 @@ def extract_article_brief(english_paragraphs, models=None, api_key=None, error_s
                 active_key = _pick_alternate_api_key(active_key)
     return ""
 
+
 # ==========================================
 # 8. LITERARY 12-STEP TRANSLATION, AUTO-POLISH & REVIEW FUNCTIONS
 # ==========================================
@@ -776,6 +1318,7 @@ def _polish_single_with_ai(
     system_instruction_override: str = None,
 ):
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not active_key or not draft_arabic.strip():
         return {"polished_arabic": draft_arabic, "audit_notes": "", "model_used": ""}
@@ -801,9 +1344,14 @@ Audit and polish this Arabic translation against its English source:
 </pass1_arabic_draft>"""
 
     sys_inst = system_instruction_override or AUTO_POLISH_SYSTEM_INSTRUCTION
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_SINGLE_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -811,13 +1359,16 @@ Audit and polish this Arabic translation against its English source:
                     api_key=active_key,
                     system_instruction=sys_inst,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
-                pol_out = str(parsed.get("polished_arabic", "")).strip()
+                pol_out = _clean_output_text(parsed.get("polished_arabic", ""))
                 if pol_out:
                     return {
                         "polished_arabic": pol_out,
                         "audit_notes": str(parsed.get("audit_notes", "")).strip(),
-                        "model_used": model_name,
+                        "model_used": used_out[-1] if used_out else model_name,
                     }
             except Exception as e:
                 _record_error(f"[Polish:{model_name}] {e}", error_sink)
@@ -829,10 +1380,11 @@ Audit and polish this Arabic translation against its English source:
                     break
     return {"polished_arabic": draft_arabic, "audit_notes": "", "model_used": ""}
 
+
 def _safe_select_polished(english_text: str, pass1_ar: str, pass2_ar: str, glossary_pairs) -> str:
     """Accepts Pass 2/3 only if it does not truncate, leak English, or drop glossary terms Pass 1 got right."""
-    p1 = (pass1_ar or "").strip()
-    p2 = (pass2_ar or "").strip()
+    p1 = _clean_output_text(pass1_ar)
+    p2 = _clean_output_text(pass2_ar)
     if not p2:
         return p1
     if not p1:
@@ -847,6 +1399,7 @@ def _safe_select_polished(english_text: str, pass1_ar: str, pass2_ar: str, gloss
         return p1
     return p2
 
+
 def translate_with_ai(
     english: str,
     glossary_pairs,
@@ -858,8 +1411,10 @@ def translate_with_ai(
     auto_polish: bool = False,
     repair_issues=None,
     previous_draft: str = "",
+    block_type: str = "paragraph",
 ):
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     micro_glossary = format_micro_glossary(english, glossary_pairs)
     local_notes = compute_local_glossary_notes(english, glossary_pairs)
@@ -881,22 +1436,28 @@ def translate_with_ai(
         if previous_draft:
             repair_block += f"<previous_flawed_attempt>\n{previous_draft}\n</previous_flawed_attempt>\n\n"
 
+    type_attr = f' type="{block_type}"' if block_type and block_type != "paragraph" else ""
     prompt = f"""{brief_block}{ctx_block}{repair_block}<glossary>
 {micro_glossary}
 </glossary>
 
-Translate the following English paragraph completely into natural Arabic:
+Translate the following English block completely into natural Arabic:
 
-<source>
+<source{type_attr}>
 {english}
 </source>"""
 
     ar_out = ""
     used_model = ""
     audit_notes = ""
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_SINGLE_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -904,11 +1465,14 @@ Translate the following English paragraph completely into natural Arabic:
                     api_key=active_key,
                     system_instruction=TRANSLATOR_SYSTEM_INSTRUCTION,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
-                candidate = str(parsed.get("arabic_translation", "")).strip()
+                candidate = _clean_output_text(parsed.get("arabic_translation", ""))
                 if candidate:
                     ar_out = candidate
-                    used_model = model_name
+                    used_model = used_out[-1] if used_out else model_name
                     break
             except Exception as e:
                 _record_error(f"[{model_name}] {e}", error_sink)
@@ -957,8 +1521,9 @@ Translate the following English paragraph completely into natural Arabic:
                 auto_polish=False,
                 repair_issues=issues,
                 previous_draft=ar_out,
+                block_type=block_type,
             )
-            rep_ar = repaired.get("arabic_translation", "").strip()
+            rep_ar = _clean_output_text(repaired.get("arabic_translation", ""))
             if rep_ar:
                 new_issues = _inspect_translation_issues(english, rep_ar, glossary_pairs)
                 if len(new_issues) < len(issues) or (
@@ -975,6 +1540,7 @@ Translate the following English paragraph completely into natural Arabic:
         "audit_notes": audit_notes,
     }
 
+
 def polish_batch_with_fallback(
     batch_pairs,
     glossary_pairs,
@@ -987,6 +1553,7 @@ def polish_batch_with_fallback(
 ):
     """Pass 2 (or Pass 3) batch Polish with strict fallback to input drafts on any failure or regression."""
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not active_key or not batch_pairs:
         return [
@@ -1009,7 +1576,7 @@ def polish_batch_with_fallback(
     )
     payload_blocks = "\n\n".join(
         [
-            f"<segment id=\"{s.get('id', 0)}\">\n"
+            f"<segment id=\"{s.get('id', 0)}\" type=\"{_normalize_block_type(s)}\">\n"
             f"<english_source>\n{s.get('english', '')}\n</english_source>\n"
             f"<pass1_arabic_draft>\n{s.get('arabic_translation', '')}\n</pass1_arabic_draft>\n"
             f"</segment>"
@@ -1031,9 +1598,14 @@ Audit and polish every segment below. Return one item per segment ID.
     by_id = {}
     notes_by_id = {}
     used_model = ""
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_BATCH_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -1041,6 +1613,9 @@ Audit and polish every segment below. Return one item per segment ID.
                     api_key=active_key,
                     system_instruction=sys_inst,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
                 for item in parsed.get("items", []):
                     if not isinstance(item, dict):
@@ -1049,12 +1624,12 @@ Audit and polish every segment below. Return one item per segment ID.
                         item_id = int(item.get("id"))
                     except (TypeError, ValueError):
                         continue
-                    pol_val = str(item.get("polished_arabic", "")).strip()
+                    pol_val = _clean_output_text(item.get("polished_arabic", ""))
                     if pol_val:
                         by_id[item_id] = pol_val
                         notes_by_id[item_id] = str(item.get("audit_notes", "")).strip()
                 if len(by_id) == len(batch_pairs):
-                    used_model = model_name
+                    used_model = used_out[-1] if used_out else model_name
                     break
             except Exception as e:
                 _record_error(f"[PolishBatch:{model_name}] {e}", error_sink)
@@ -1071,7 +1646,8 @@ Audit and polish every segment below. Return one item per segment ID.
     for s in batch_pairs:
         seg_id = int(s.get("id", 0))
         eng_text = s.get("english", "")
-        pass1_ar = str(s.get("arabic_translation", "")).strip()
+        btype = _normalize_block_type(s)
+        pass1_ar = _clean_output_text(s.get("arabic_translation", ""))
         pass2_ar = by_id.get(seg_id, "")
         final_ar = _safe_select_polished(eng_text, pass1_ar, pass2_ar, glossary_pairs)
         seg_model = used_model or s.get("model_used", "")
@@ -1090,8 +1666,9 @@ Audit and polish every segment below. Return one item per segment ID.
                 auto_polish=False,
                 repair_issues=issues,
                 previous_draft=final_ar,
+                block_type=btype,
             )
-            rep_ar = repaired.get("arabic_translation", "").strip()
+            rep_ar = _clean_output_text(repaired.get("arabic_translation", ""))
             if rep_ar:
                 new_issues = _inspect_translation_issues(eng_text, rep_ar, glossary_pairs)
                 if len(new_issues) < len(issues) or (
@@ -1114,6 +1691,7 @@ Audit and polish every segment below. Return one item per segment ID.
         })
     return results
 
+
 def translate_batch_with_fallback(
     batch_segments,
     glossary_pairs,
@@ -1125,6 +1703,7 @@ def translate_batch_with_fallback(
     auto_polish: bool = False,
 ):
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not active_key:
         _record_error("Google GenAI SDK missing or GEMINI_API_KEYS not configured.", error_sink)
@@ -1142,7 +1721,7 @@ def translate_batch_with_fallback(
     )
     input_payload = "\n\n".join(
         [
-            f"<segment id=\"{s.get('id', 0)}\">\n{s.get('english', '')}\n</segment>"
+            f"<segment id=\"{s.get('id', 0)}\" type=\"{_normalize_block_type(s)}\">\n{s.get('english', '')}\n</segment>"
             for s in batch_segments
         ]
     )
@@ -1159,9 +1738,14 @@ Translate every segment inside <segments> completely into natural Arabic. Return
 
     by_id = {}
     used_model = ""
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_BATCH_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -1169,6 +1753,9 @@ Translate every segment inside <segments> completely into natural Arabic. Return
                     api_key=active_key,
                     system_instruction=TRANSLATOR_SYSTEM_INSTRUCTION,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
                 for item in parsed.get("items", []):
                     if not isinstance(item, dict):
@@ -1177,11 +1764,11 @@ Translate every segment inside <segments> completely into natural Arabic. Return
                         item_id = int(item.get("id"))
                     except (TypeError, ValueError):
                         continue
-                    ar_val = str(item.get("arabic_translation", "")).strip()
+                    ar_val = _clean_output_text(item.get("arabic_translation", ""))
                     if ar_val:
                         by_id[item_id] = ar_val
                 if len(by_id) == len(batch_segments):
-                    used_model = model_name
+                    used_model = used_out[-1] if used_out else model_name
                     break
             except Exception as e:
                 _record_error(f"[{model_name}] {e}", error_sink)
@@ -1198,6 +1785,7 @@ Translate every segment inside <segments> completely into natural Arabic. Return
     for s in batch_segments:
         seg_id = int(s.get("id", 0))
         eng_text = s.get("english", "")
+        btype = _normalize_block_type(s)
         local_notes = compute_local_glossary_notes(eng_text, glossary_pairs)
         ar_val = by_id.get(seg_id, "")
         seg_model = used_model
@@ -1213,8 +1801,9 @@ Translate every segment inside <segments> completely into natural Arabic. Return
                 article_brief=article_brief,
                 prev_context=prev_context,
                 auto_polish=False,
+                block_type=btype,
             )
-            retry_ar = res.get("arabic_translation", "").strip()
+            retry_ar = _clean_output_text(res.get("arabic_translation", ""))
             if len(retry_ar) > len(ar_val):
                 ar_val = retry_ar
                 if res.get("model_used"):
@@ -1235,8 +1824,9 @@ Translate every segment inside <segments> completely into natural Arabic. Return
                     auto_polish=False,
                     repair_issues=issues,
                     previous_draft=ar_val,
+                    block_type=btype,
                 )
-                rep_ar = repaired.get("arabic_translation", "").strip()
+                rep_ar = _clean_output_text(repaired.get("arabic_translation", ""))
                 if rep_ar:
                     new_issues = _inspect_translation_issues(eng_text, rep_ar, glossary_pairs)
                     if len(new_issues) < len(issues) or (
@@ -1251,6 +1841,7 @@ Translate every segment inside <segments> completely into natural Arabic. Return
 
         pass1_results.append({
             "id": seg_id,
+            "block_type": btype,
             "english": eng_text,
             "arabic_translation": ar_val,
             "glossary_notes": local_notes,
@@ -1278,11 +1869,569 @@ Translate every segment inside <segments> completely into natural Arabic. Return
         for r in pass1_results
     ]
 
+
+# ==========================================
+# 9. STRUCTURED TABLE TRANSLATION, POLISH & REVIEW
+# ==========================================
+def _extract_validated_table_rows(parsed_rows_raw, src_rows):
+    """Validates exact row_id coverage and exact column counts for every row."""
+    if not isinstance(parsed_rows_raw, list) or not src_rows:
+        return None
+    by_rid = {}
+    for item in parsed_rows_raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            rid = int(item.get("row_id"))
+        except (TypeError, ValueError):
+            continue
+        cells = item.get("cells")
+        if isinstance(cells, list):
+            by_rid[rid] = [_clean_output_text(_clean_cell_text(c)) for c in cells]
+
+    if len(by_rid) != len(src_rows):
+        return None
+
+    ordered = []
+    for r_idx, s_row in enumerate(src_rows):
+        if r_idx not in by_rid:
+            return None
+        a_row = by_rid[r_idx]
+        if len(a_row) != len(s_row):
+            return None
+        ordered.append(a_row)
+    return ordered
+
+
+def _translate_table_row_with_ai(
+    row_idx: int,
+    row_cells: list,
+    header_row_en: list,
+    header_row_ar: list,
+    glossary_pairs,
+    models=None,
+    api_key=None,
+    error_sink=None,
+    article_brief: str = "",
+    prev_context: str = "",
+):
+    """Translates a single table row with exact column count validation and cell-by-cell fallback."""
+    models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
+    active_key = api_key or _get_next_api_key_threadsafe()
+    expected_cols = len(row_cells)
+    row_text_joined = " | ".join(_clean_cell_text(c) for c in row_cells)
+    micro_glossary = format_micro_glossary(row_text_joined, glossary_pairs)
+
+    brief_block = f"<article_brief>\n{article_brief}\n</article_brief>\n\n" if article_brief else ""
+    ctx_parts = []
+    if prev_context:
+        ctx_parts.append(prev_context)
+    if row_idx > 0 and header_row_en:
+        ctx_parts.append(f"Table Header Row (English): {json.dumps(header_row_en, ensure_ascii=False)}")
+    if row_idx > 0 and header_row_ar:
+        ctx_parts.append(f"Table Header Row (Arabic): {json.dumps(header_row_ar, ensure_ascii=False)}")
+    ctx_block = (
+        f"<read_only_context>\n" + "\n".join(ctx_parts) + "\n</read_only_context>\n\n"
+        if ctx_parts else ""
+    )
+
+    prompt = f"""{brief_block}{ctx_block}<glossary>
+{micro_glossary}
+</glossary>
+
+Translate row #{row_idx} below into Arabic. You MUST return EXACTLY {expected_cols} strings in 'cells' matching the exact column order.
+
+<source_row>
+{json.dumps(row_cells, ensure_ascii=False)}
+</source_row>"""
+
+    ar_row = None
+    used_model = ""
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
+        for attempt in range(MAX_SINGLE_RETRIES):
+            try:
+                used_out = []
+                parsed = _call_gemini(
+                    model_name,
+                    prompt,
+                    SingleTableRowResult,
+                    api_key=active_key,
+                    system_instruction=TABLE_TRANSLATOR_SYSTEM_INSTRUCTION,
+                    temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
+                )
+                cells = parsed.get("cells")
+                if isinstance(cells, list) and len(cells) == expected_cols:
+                    ar_row = [_clean_output_text(_clean_cell_text(c)) for c in cells]
+                    used_model = used_out[-1] if used_out else model_name
+                    break
+            except Exception as e:
+                _record_error(f"[TableRow:{model_name}] {e}", error_sink)
+                if _is_quota_error(str(e)):
+                    active_key = _pick_alternate_api_key(active_key)
+                if _is_retryable(str(e)):
+                    _backoff_sleep(attempt)
+                else:
+                    break
+        if ar_row is not None:
+            break
+
+    if ar_row is None:
+        ar_row = [""] * expected_cols
+
+    # Cell-by-cell fallback for any missing or untranslated cell in this row
+    for c_idx, en_cell in enumerate(row_cells):
+        en_s = _clean_cell_text(en_cell)
+        if not en_s:
+            ar_row[c_idx] = ""
+            continue
+        if not _cell_is_complete(en_s, ar_row[c_idx]):
+            col_hdr = header_row_en[c_idx] if header_row_en and c_idx < len(header_row_en) else ""
+            cell_ctx = f"Table cell in column '{col_hdr}' (row {row_idx}). Keep concise for table cell." if col_hdr else f"Table cell (row {row_idx})."
+            if prev_context:
+                cell_ctx = f"{prev_context}\n{cell_ctx}"
+            cell_res = translate_with_ai(
+                en_s,
+                glossary_pairs,
+                models=models,
+                api_key=active_key,
+                error_sink=error_sink,
+                article_brief=article_brief,
+                prev_context=cell_ctx,
+                auto_polish=False,
+            )
+            c_ar = _clean_output_text(_clean_cell_text(cell_res.get("arabic_translation", "")))
+            if c_ar:
+                ar_row[c_idx] = c_ar
+                if cell_res.get("model_used"):
+                    used_model = cell_res["model_used"]
+            elif not re.search(r"[a-zA-Z]", en_s):
+                ar_row[c_idx] = en_s
+
+    return ar_row, used_model
+
+
+def _polish_table_with_ai(
+    src_rows: list,
+    pass1_rows: list,
+    glossary_pairs,
+    models=None,
+    api_key=None,
+    error_sink=None,
+    article_brief: str = "",
+    prev_context: str = "",
+):
+    """Pass 2 auto-polish for tables with per-cell _safe_select_polished guards."""
+    models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
+    active_key = api_key or _get_next_api_key_threadsafe()
+    if not GENAI_AVAILABLE or not active_key or not src_rows or not _table_rows_shape_valid(src_rows, pass1_rows):
+        return pass1_rows, "", ""
+
+    combined_eng = mirror_table_rows_to_text(src_rows)
+    micro_glossary = format_micro_glossary(combined_eng, glossary_pairs)
+    brief_block = f"<article_brief>\n{article_brief}\n</article_brief>\n\n" if article_brief else ""
+    ctx_block = f"<read_only_context>\n{prev_context}\n</read_only_context>\n\n" if prev_context else ""
+
+    src_payload = [{"row_id": r_idx, "cells": r} for r_idx, r in enumerate(src_rows)]
+    p1_payload = [{"row_id": r_idx, "cells": r} for r_idx, r in enumerate(pass1_rows)]
+
+    prompt = f"""{brief_block}{ctx_block}<glossary>
+{micro_glossary}
+</glossary>
+
+Audit and polish this Arabic table translation against the English source table.
+Return EXACTLY {len(src_rows)} rows with the exact same column count per row.
+
+<english_source_table>
+{json.dumps(src_payload, ensure_ascii=False)}
+</english_source_table>
+
+<pass1_arabic_table>
+{json.dumps(p1_payload, ensure_ascii=False)}
+</pass1_arabic_table>"""
+
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
+        for attempt in range(MAX_SINGLE_RETRIES):
+            try:
+                used_out = []
+                parsed = _call_gemini(
+                    model_name,
+                    prompt,
+                    TablePolishResult,
+                    api_key=active_key,
+                    system_instruction=TABLE_POLISH_SYSTEM_INSTRUCTION,
+                    temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
+                )
+                pol_rows = _extract_validated_table_rows(parsed.get("rows"), src_rows)
+                if pol_rows is not None:
+                    safe_rows = []
+                    for s_row, p1_row, p2_row in zip(src_rows, pass1_rows, pol_rows):
+                        safe_row = []
+                        for en_c, p1_c, p2_c in zip(s_row, p1_row, p2_row):
+                            if not _clean_cell_text(en_c):
+                                safe_row.append("")
+                            else:
+                                safe_row.append(
+                                    _clean_cell_text(_safe_select_polished(en_c, p1_c, p2_c, glossary_pairs))
+                                )
+                        safe_rows.append(safe_row)
+                    return (
+                        safe_rows,
+                        str(parsed.get("audit_notes", "")).strip(),
+                        used_out[-1] if used_out else model_name,
+                    )
+            except Exception as e:
+                _record_error(f"[TablePolish:{model_name}] {e}", error_sink)
+                if _is_quota_error(str(e)):
+                    active_key = _pick_alternate_api_key(active_key)
+                if _is_retryable(str(e)):
+                    _backoff_sleep(attempt)
+                else:
+                    break
+
+    return pass1_rows, "", ""
+
+
+def translate_table_with_ai(
+    table_rows: list,
+    glossary_pairs,
+    models=None,
+    api_key=None,
+    error_sink=None,
+    article_brief: str = "",
+    prev_context: str = "",
+    auto_polish: bool = True,
+):
+    """
+    Translates an entire table in one structured call with strict row/column validation,
+    automatic row-by-row fallback, cell-by-cell fallback, and Pass 2 cell-guarded polish.
+    Always mirrors user_table_rows into user_arabic.
+    """
+    src_rows = [[_clean_cell_text(c) for c in (r if isinstance(r, list) else [r])] for r in (table_rows or [])]
+    if not src_rows:
+        return {
+            "table_rows": [],
+            "arabic_table_rows": [],
+            "user_table_rows": [],
+            "user_arabic": "",
+            "glossary_notes": "None",
+            "model_used": "",
+            "audit_notes": "",
+        }
+
+    models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
+    active_key = api_key or _get_next_api_key_threadsafe()
+    combined_eng = mirror_table_rows_to_text(src_rows)
+    micro_glossary = format_micro_glossary(combined_eng, glossary_pairs)
+    local_notes = compute_local_glossary_notes(combined_eng, glossary_pairs)
+
+    if not GENAI_AVAILABLE or not active_key:
+        _record_error("Google GenAI SDK missing or GEMINI_API_KEYS not configured.", error_sink)
+        empty_rows = [["" for _ in r] for r in src_rows]
+        return {
+            "table_rows": src_rows,
+            "arabic_table_rows": empty_rows,
+            "user_table_rows": [list(r) for r in empty_rows],
+            "user_arabic": "",
+            "glossary_notes": "⚠ Error",
+            "model_used": "",
+            "audit_notes": "",
+        }
+
+    brief_block = f"<article_brief>\n{article_brief}\n</article_brief>\n\n" if article_brief else ""
+    ctx_block = f"<read_only_context>\n{prev_context}\n</read_only_context>\n\n" if prev_context else ""
+    src_payload = [{"row_id": r_idx, "cells": r} for r_idx, r in enumerate(src_rows)]
+    col_counts_desc = ", ".join(f"row {idx}: {len(r)} cells" for idx, r in enumerate(src_rows))
+
+    prompt = f"""{brief_block}{ctx_block}<glossary>
+{micro_glossary}
+</glossary>
+
+Translate the entire table below into natural Arabic.
+MANDATORY STRUCTURE: Return EXACTLY {len(src_rows)} rows with row_id 0..{len(src_rows) - 1} and exact cell counts ({col_counts_desc}).
+
+<source_table>
+{json.dumps(src_payload, ensure_ascii=False)}
+</source_table>"""
+
+    ar_rows = None
+    used_model = ""
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
+        for attempt in range(MAX_BATCH_RETRIES):
+            try:
+                used_out = []
+                parsed = _call_gemini(
+                    model_name,
+                    prompt,
+                    TableTranslationResult,
+                    api_key=active_key,
+                    system_instruction=TABLE_TRANSLATOR_SYSTEM_INSTRUCTION,
+                    temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
+                )
+                validated = _extract_validated_table_rows(parsed.get("rows"), src_rows)
+                if validated is not None:
+                    ar_rows = validated
+                    used_model = used_out[-1] if used_out else model_name
+                    break
+            except Exception as e:
+                _record_error(f"[Table:{model_name}] {e}", error_sink)
+                if _is_quota_error(str(e)):
+                    active_key = _pick_alternate_api_key(active_key)
+                if _is_retryable(str(e)):
+                    _backoff_sleep(attempt)
+                else:
+                    break
+        if ar_rows is not None:
+            break
+
+    # Fallback: Row-by-row (and cell-by-cell inside row helper) if full-table failed or any cell incomplete
+    if ar_rows is None or not _table_rows_all_complete(src_rows, ar_rows):
+        if ar_rows is None:
+            ar_rows = [["" for _ in r] for r in src_rows]
+        header_en = src_rows[0] if src_rows else []
+        header_ar = []
+        for r_idx, s_row in enumerate(src_rows):
+            if r_idx > 0 and ar_rows:
+                header_ar = ar_rows[0]
+            row_ok = len(ar_rows[r_idx]) == len(s_row) and all(
+                _cell_is_complete(en_c, ar_c) for en_c, ar_c in zip(s_row, ar_rows[r_idx])
+            )
+            if not row_ok:
+                fixed_row, m_row = _translate_table_row_with_ai(
+                    row_idx=r_idx,
+                    row_cells=s_row,
+                    header_row_en=header_en,
+                    header_row_ar=header_ar,
+                    glossary_pairs=glossary_pairs,
+                    models=models,
+                    api_key=active_key,
+                    error_sink=error_sink,
+                    article_brief=article_brief,
+                    prev_context=prev_context,
+                )
+                ar_rows[r_idx] = fixed_row
+                if m_row:
+                    used_model = m_row
+
+    audit_notes = ""
+    if auto_polish and _table_rows_shape_valid(src_rows, ar_rows):
+        pol_rows, pol_notes, pol_model = _polish_table_with_ai(
+            src_rows=src_rows,
+            pass1_rows=ar_rows,
+            glossary_pairs=glossary_pairs,
+            models=models,
+            api_key=active_key,
+            error_sink=error_sink,
+            article_brief=article_brief,
+            prev_context=prev_context,
+        )
+        if _table_rows_shape_valid(src_rows, pol_rows):
+            ar_rows = pol_rows
+            audit_notes = pol_notes
+            if pol_model:
+                used_model = pol_model
+
+    mirrored_ar = mirror_table_rows_to_text(ar_rows)
+    if not _table_rows_all_complete(src_rows, ar_rows):
+        local_notes = "⚠ Error" if not mirrored_ar else local_notes
+
+    return {
+        "table_rows": src_rows,
+        "arabic_table_rows": ar_rows,
+        "user_table_rows": [list(r) for r in ar_rows],
+        "user_arabic": mirrored_ar,
+        "glossary_notes": local_notes,
+        "model_used": used_model,
+        "audit_notes": audit_notes,
+    }
+
+
+def review_table_with_ai(
+    src_rows: list,
+    orig_ar_rows: list,
+    glossary_pairs,
+    models=None,
+    api_key=None,
+    error_sink=None,
+    article_brief: str = "",
+    prev_context: str = "",
+):
+    """
+    Reviews a translated table as a structured table, returning cell-level suggestions,
+    exact row/column dimensions, status, concise Arabic reasoning, and mirrored text.
+    """
+    clean_src = [[_clean_cell_text(c) for c in (r if isinstance(r, list) else [r])] for r in (src_rows or [])]
+    clean_orig = _fit_table_rows_to_shape(clean_src, orig_ar_rows)
+    if not clean_src:
+        return {
+            "status": "perfect",
+            "original_table_rows": [],
+            "suggested_table_rows": [],
+            "user_table_rows": [],
+            "reasoning": "",
+            "model_used": "",
+        }
+
+    models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
+    active_key = api_key or _get_next_api_key_threadsafe()
+
+    # Fill any completely empty Arabic cells first so Reviewer has full drafts to review
+    if not _table_rows_all_complete(clean_src, clean_orig):
+        tr_fill = translate_table_with_ai(
+            clean_src,
+            glossary_pairs,
+            models=models,
+            api_key=active_key,
+            error_sink=error_sink,
+            article_brief=article_brief,
+            prev_context=prev_context,
+            auto_polish=False,
+        )
+        filled_rows = tr_fill.get("user_table_rows") or []
+        if _table_rows_shape_valid(clean_src, filled_rows):
+            for r_idx in range(len(clean_src)):
+                for c_idx in range(len(clean_src[r_idx])):
+                    if not _cell_is_complete(clean_src[r_idx][c_idx], clean_orig[r_idx][c_idx]):
+                        clean_orig[r_idx][c_idx] = filled_rows[r_idx][c_idx]
+
+    combined_eng = mirror_table_rows_to_text(clean_src)
+    micro_glossary = format_micro_glossary(combined_eng, glossary_pairs)
+    brief_block = f"<article_brief>\n{article_brief}\n</article_brief>\n\n" if article_brief else ""
+    ctx_block = f"<read_only_context>\n{prev_context}\n</read_only_context>\n\n" if prev_context else ""
+
+    src_payload = [{"row_id": r_idx, "cells": r} for r_idx, r in enumerate(clean_src)]
+    orig_payload = [{"row_id": r_idx, "cells": r} for r_idx, r in enumerate(clean_orig)]
+
+    prompt = f"""{brief_block}{ctx_block}<glossary>
+{micro_glossary}
+</glossary>
+
+Review this Arabic table translation against its English source table.
+MANDATORY: Return EXACTLY {len(clean_src)} rows matching the exact source row_id and column counts.
+
+<english_source_table>
+{json.dumps(src_payload, ensure_ascii=False)}
+</english_source_table>
+
+<original_arabic_table>
+{json.dumps(orig_payload, ensure_ascii=False)}
+</original_arabic_table>"""
+
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
+        for attempt in range(MAX_SINGLE_RETRIES):
+            try:
+                used_out = []
+                parsed = _call_gemini(
+                    model_name,
+                    prompt,
+                    TableReviewResult,
+                    api_key=active_key,
+                    system_instruction=TABLE_REVIEWER_SYSTEM_INSTRUCTION,
+                    temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
+                )
+                sug_rows = _extract_validated_table_rows(parsed.get("rows"), clean_src)
+                if sug_rows is not None:
+                    status = _normalize_review_status(parsed.get("status", "minor_edits"))
+                    reasoning = str(parsed.get("reasoning", "")).strip()
+                    if status == "perfect":
+                        sug_rows = [list(r) for r in clean_orig]
+                    else:
+                        safe_rows = []
+                        for s_row, o_row, sug_row in zip(clean_src, clean_orig, sug_rows):
+                            safe_r = []
+                            for en_c, o_c, sug_c in zip(s_row, o_row, sug_row):
+                                if not _clean_cell_text(en_c):
+                                    safe_r.append("")
+                                else:
+                                    safe_r.append(
+                                        _clean_cell_text(_safe_select_polished(en_c, o_c, sug_c, glossary_pairs))
+                                    )
+                            safe_rows.append(safe_r)
+                        sug_rows = safe_rows
+                    return {
+                        "status": status,
+                        "original_table_rows": clean_orig,
+                        "suggested_table_rows": sug_rows,
+                        "user_table_rows": [list(r) for r in sug_rows],
+                        "reasoning": reasoning,
+                        "model_used": used_out[-1] if used_out else model_name,
+                    }
+            except Exception as e:
+                _record_error(f"[TableReview:{model_name}] {e}", error_sink)
+                if _is_quota_error(str(e)):
+                    active_key = _pick_alternate_api_key(active_key)
+                if _is_retryable(str(e)):
+                    _backoff_sleep(attempt)
+                else:
+                    break
+
+    # Safe fallback: polish cell-by-cell/row-by-row if full table review failed shape validation
+    pol_rows, pol_notes, pol_model = _polish_table_with_ai(
+        src_rows=clean_src,
+        pass1_rows=clean_orig,
+        glossary_pairs=glossary_pairs,
+        models=models,
+        api_key=active_key,
+        error_sink=error_sink,
+        article_brief=article_brief,
+        prev_context=prev_context,
+    )
+    if _table_rows_shape_valid(clean_src, pol_rows):
+        any_changed = pol_rows != clean_orig
+        return {
+            "status": "minor_edits" if any_changed else "perfect",
+            "original_table_rows": clean_orig,
+            "suggested_table_rows": pol_rows,
+            "user_table_rows": [list(r) for r in pol_rows],
+            "reasoning": pol_notes or ("تم تدقيق خلايا الجدول آلياً." if any_changed else "ترجمة الجدول دقيقة ومطابقة."),
+            "model_used": pol_model,
+        }
+
+    return {
+        "status": "major_rewrite",
+        "original_table_rows": clean_orig,
+        "suggested_table_rows": [list(r) for r in clean_orig],
+        "user_table_rows": [list(r) for r in clean_orig],
+        "reasoning": "⚠ Error",
+        "model_used": "",
+    }
+
+
 def _normalize_review_status(raw_status: str) -> str:
     st_val = str(raw_status or "").strip().lower()
     if st_val in VALID_REVIEW_STATUSES:
         return st_val
     return "minor_edits"
+
 
 def review_with_ai(
     english: str,
@@ -1295,6 +2444,7 @@ def review_with_ai(
     prev_context: str = "",
 ):
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     micro_glossary = format_micro_glossary(english, glossary_pairs)
 
@@ -1317,9 +2467,13 @@ Review this translation pair:
 {arabic}
 </original_arabic>"""
 
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_SINGLE_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -1327,8 +2481,11 @@ Review this translation pair:
                     api_key=active_key,
                     system_instruction=REVIEWER_SYSTEM_INSTRUCTION,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
-                sug_out = str(parsed.get("suggested_arabic", "")).strip()
+                sug_out = _clean_output_text(parsed.get("suggested_arabic", ""))
                 status = _normalize_review_status(parsed.get("status", "minor_edits"))
                 if sug_out:
                     if status == "perfect" and arabic.strip():
@@ -1339,7 +2496,7 @@ Review this translation pair:
                         "status": status,
                         "suggested_arabic": sug_out,
                         "reasoning": str(parsed.get("reasoning", "")).strip(),
-                        "model_used": model_name,
+                        "model_used": used_out[-1] if used_out else model_name,
                     }
             except Exception as e:
                 _record_error(f"[{model_name}] {e}", error_sink)
@@ -1351,6 +2508,7 @@ Review this translation pair:
                     break
     return {"status": "major_rewrite", "suggested_arabic": arabic, "reasoning": "⚠ Error", "model_used": ""}
 
+
 def review_batch_with_fallback(
     batch_segments,
     glossary_pairs,
@@ -1361,6 +2519,7 @@ def review_batch_with_fallback(
     prev_context: str = "",
 ):
     models = models or get_filtered_live_models()
+    is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
     if not GENAI_AVAILABLE or not active_key:
         _record_error("Google GenAI SDK missing or GEMINI_API_KEYS not configured.", error_sink)
@@ -1378,7 +2537,7 @@ def review_batch_with_fallback(
     )
     input_payload = "\n\n".join(
         [
-            f"<segment id=\"{s.get('id', 0)}\">\n"
+            f"<segment id=\"{s.get('id', 0)}\" type=\"{_normalize_block_type(s)}\">\n"
             f"<english_source>\n{s.get('english', '')}\n</english_source>\n"
             f"<original_arabic>\n{s.get('arabic', '')}\n</original_arabic>\n"
             f"</segment>"
@@ -1398,9 +2557,14 @@ Review every segment pair inside <segments>. Return one item per segment ID.
 
     by_id = {}
     used_model = ""
-    for model_name in models:
+    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+
+    for model_name in candidate_models:
+        if _is_model_quarantined(model_name):
+            continue
         for attempt in range(MAX_BATCH_RETRIES):
             try:
+                used_out = []
                 parsed = _call_gemini(
                     model_name,
                     prompt,
@@ -1408,6 +2572,9 @@ Review every segment pair inside <segments>. Return one item per segment ID.
                     api_key=active_key,
                     system_instruction=REVIEWER_SYSTEM_INSTRUCTION,
                     temperature=0.1,
+                    is_admin_pool=is_admin_pool,
+                    used_model_out=used_out,
+                    error_sink=error_sink,
                 )
                 for item in parsed.get("items", []):
                     if not isinstance(item, dict):
@@ -1416,10 +2583,10 @@ Review every segment pair inside <segments>. Return one item per segment ID.
                         item_id = int(item.get("id"))
                     except (TypeError, ValueError):
                         continue
-                    if str(item.get("suggested_arabic", "")).strip():
+                    if _clean_output_text(item.get("suggested_arabic", "")):
                         by_id[item_id] = item
                 if len(by_id) == len(batch_segments):
-                    used_model = model_name
+                    used_model = used_out[-1] if used_out else model_name
                     break
             except Exception as e:
                 _record_error(f"[{model_name}] {e}", error_sink)
@@ -1441,7 +2608,7 @@ Review every segment pair inside <segments>. Return one item per segment ID.
         item = by_id.get(seg_id)
         if item:
             status = _normalize_review_status(item.get("status", "minor_edits"))
-            suggested = str(item.get("suggested_arabic", "")).strip()
+            suggested = _clean_output_text(item.get("suggested_arabic", ""))
             reasoning = str(item.get("reasoning", "")).strip()
             if status == "perfect" and orig_ar.strip():
                 suggested = orig_ar.strip()
@@ -1481,8 +2648,9 @@ Review every segment pair inside <segments>. Return one item per segment ID.
         })
     return results
 
+
 # ==========================================
-# 9. HIGH-LEVEL PIPELINES (TRANSLATOR, REVIEWER, RETRY & DIAGNOSTICS)
+# 10. HIGH-LEVEL PIPELINES (TRANSLATOR, REVIEWER, RETRY & DIAGNOSTICS)
 # ==========================================
 def run_translator_ai_pipeline(
     paras,
@@ -1498,11 +2666,11 @@ def run_translator_ai_pipeline(
 ):
     """
     Returns (processed_segments, model_used).
-    Runs automated 2-Pass translation (Stage 0 Article Brief -> Pass 1 Draft -> Pass 2 Auto-Polish + Quality Guards)
-    by default while preserving full backward compatibility with app.py.
+    Preserves block_type metadata (titles, headings, lists, paragraphs, native tables)
+    while running 2-Pass translation (Article Brief -> Pass 1 -> Pass 2 Polish + Guards).
     """
     if not skip_drive_import:
-        has_arabic_in_drive = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+        has_arabic_in_drive = any(_block_has_arabic(p) for p in (paras or []))
         if has_arabic_in_drive:
             imported = import_existing_drive_translation(paras, glossary_pairs)
             if on_batch_done:
@@ -1510,10 +2678,30 @@ def run_translator_ai_pipeline(
             return imported, "Imported from Drive"
 
     models = models or get_filtered_live_models()
-    indexed_paras = [{"id": idx + 1, "text": p.get("text", "")} for idx, p in enumerate(paras)]
-    batches = build_word_budget_batches(indexed_paras, lambda x: x["text"], TARGET_TRANS_WORDS, MAX_TRANS_PARAS)
-    if not batches:
+    indexed_blocks = []
+    for idx, p in enumerate(paras or []):
+        btype = _normalize_block_type(p)
+        blk = {
+            "id": idx + 1,
+            "block_type": btype,
+            "text": p.get("text", "") if isinstance(p, dict) else str(p or ""),
+        }
+        if btype == "table":
+            t_rows = p.get("table_rows") or []
+            blk["table_rows"] = t_rows
+            blk["num_rows"] = p.get("num_rows", len(t_rows))
+            blk["num_cols"] = p.get("num_cols", max((len(r) for r in t_rows), default=0))
+            blk["has_merged_cells"] = bool(p.get("has_merged_cells", False))
+            if not blk["text"] and t_rows:
+                blk["text"] = mirror_table_rows_to_text(t_rows)
+        indexed_blocks.append(blk)
+
+    if not indexed_blocks:
         return [], ""
+
+    text_blocks = [b for b in indexed_blocks if b["block_type"] != "table"]
+    table_blocks = [b for b in indexed_blocks if b["block_type"] == "table"]
+    batches = build_word_budget_batches(text_blocks, lambda x: x["text"], TARGET_TRANS_WORDS, MAX_TRANS_PARAS)
 
     keys = [pinned_api_key] if pinned_api_key else (api_keys if api_keys is not None else get_api_key_list())
     keys = [k for k in keys if k]
@@ -1523,7 +2711,7 @@ def run_translator_ai_pipeline(
 
     # Stage 0: Extract article-level continuity brief and merge any manual Admin overrides
     auto_brief = extract_article_brief(
-        [p["text"] for p in indexed_paras],
+        [b["text"] for b in indexed_blocks],
         models=models,
         api_key=keys[0],
         error_sink=error_sink,
@@ -1533,11 +2721,13 @@ def run_translator_ai_pipeline(
     else:
         article_brief = manual_brief_override or auto_brief
 
-    total_batches = len(batches)
-    total_steps = total_batches * (2 if auto_polish else 1)
+    total_text_batches = len(batches)
+    total_table_jobs = len(table_blocks)
+    total_steps = (total_text_batches * (2 if auto_polish else 1)) + total_table_jobs
+    total_steps = max(total_steps, 1)
 
     def _run_pass1_batch(b_idx, batch, key_to_use, local_errs=None):
-        payload = [{"id": p["id"], "english": p["text"]} for p in batch]
+        payload = [{"id": p["id"], "block_type": p["block_type"], "english": p["text"]} for p in batch]
         prev_ctx = _build_batch_read_only_context(batches, b_idx, lambda x: x["text"])
         ai_results = translate_batch_with_fallback(
             payload,
@@ -1558,6 +2748,7 @@ def run_translator_ai_pipeline(
                 used_m = ai_res["model_used"]
             out.append({
                 "id": p["id"],
+                "block_type": p["block_type"],
                 "english": p["text"],
                 "arabic_translation": ar_txt,
                 "glossary_notes": ai_res.get("glossary_notes", ""),
@@ -1592,6 +2783,7 @@ def run_translator_ai_pipeline(
                 used_m = p_res["model_used"]
             out.append({
                 "id": seg["id"],
+                "block_type": seg.get("block_type", "paragraph"),
                 "english": seg["english"],
                 "arabic_translation": ar_txt,
                 "glossary_notes": p_res.get("glossary_notes", seg.get("glossary_notes", "")),
@@ -1601,14 +2793,53 @@ def run_translator_ai_pipeline(
             })
         return out, used_m
 
-    def _strip_internal_fields(chunks):
-        cleaned = []
-        for chunk in chunks:
+    def _run_table_job(tbl_blk, key_to_use, local_errs=None):
+        prev_ctx = ""
+        tbl_id = tbl_blk["id"]
+        if tbl_id > 1:
+            prev_blk = indexed_blocks[tbl_id - 2]
+            prev_en_tail = _extract_tail_context(prev_blk.get("text", ""))
+            if prev_en_tail:
+                prev_ctx = f"Immediately Preceding English Context: {prev_en_tail}"
+        res = translate_table_with_ai(
+            table_rows=tbl_blk.get("table_rows") or [],
+            glossary_pairs=glossary_pairs,
+            models=models,
+            api_key=key_to_use,
+            error_sink=local_errs,
+            article_brief=article_brief,
+            prev_context=prev_ctx,
+            auto_polish=auto_polish,
+        )
+        mirrored_ar = res.get("user_arabic", "")
+        seg = {
+            "id": tbl_id,
+            "block_type": "table",
+            "english": tbl_blk.get("text", "") or mirror_table_rows_to_text(res.get("table_rows") or []),
+            "table_rows": res.get("table_rows") or tbl_blk.get("table_rows") or [],
+            "arabic_table_rows": res.get("arabic_table_rows") or [],
+            "user_table_rows": res.get("user_table_rows") or [],
+            "num_rows": tbl_blk.get("num_rows", len(res.get("table_rows") or [])),
+            "num_cols": tbl_blk.get("num_cols", max((len(r) for r in (res.get("table_rows") or [])), default=0)),
+            "has_merged_cells": bool(tbl_blk.get("has_merged_cells", False)),
+            "arabic_translation": mirrored_ar,
+            "user_arabic": mirrored_ar,
+            "glossary_notes": res.get("glossary_notes", "None"),
+            "is_approved": False,
+        }
+        if res.get("audit_notes"):
+            seg["audit_notes"] = res["audit_notes"]
+        return seg, res.get("model_used", "")
+
+    def _finalize_ordered(text_chunks, table_segments_map):
+        by_id = {}
+        for chunk in text_chunks:
             if not chunk:
                 continue
             for seg in chunk:
                 item = {
                     "id": seg["id"],
+                    "block_type": seg.get("block_type", "paragraph"),
                     "english": seg["english"],
                     "arabic_translation": seg["arabic_translation"],
                     "glossary_notes": seg["glossary_notes"],
@@ -1617,15 +2848,19 @@ def run_translator_ai_pipeline(
                 }
                 if seg.get("audit_notes"):
                     item["audit_notes"] = seg["audit_notes"]
-                cleaned.append(item)
-        return cleaned
+                by_id[item["id"]] = item
+        for tid, tseg in table_segments_map.items():
+            by_id[tid] = tseg
+        return [by_id[b["id"]] for b in indexed_blocks if b["id"] in by_id]
 
-    if pinned_api_key or len(keys) == 1 or total_batches == 1:
+    completed = 0
+    model_used = ""
+    table_segments_map = {}
+
+    if pinned_api_key or len(keys) == 1 or (total_text_batches <= 1 and total_table_jobs == 0):
         use_key = keys[0]
-        pass1_chunks = [None] * total_batches
-        final_chunks = [None] * total_batches
-        completed = 0
-        model_used = ""
+        pass1_chunks = [None] * total_text_batches
+        final_chunks = [None] * total_text_batches
 
         for b_idx, batch in enumerate(batches):
             p1_out, m = _run_pass1_batch(b_idx, batch, use_key, error_sink)
@@ -1636,46 +2871,68 @@ def run_translator_ai_pipeline(
             if on_batch_done:
                 on_batch_done(completed, total_steps, model_used)
 
-        if not auto_polish:
-            return _strip_internal_fields(pass1_chunks), model_used
+        if auto_polish:
+            for b_idx, p1_chunk in enumerate(pass1_chunks):
+                prev_ar_tail = ""
+                if b_idx > 0 and final_chunks[b_idx - 1]:
+                    prev_ar_tail = _extract_tail_context(final_chunks[b_idx - 1][-1].get("arabic_translation", ""))
+                p2_out, m = _run_pass2_batch(b_idx, p1_chunk, prev_ar_tail, use_key, error_sink)
+                final_chunks[b_idx] = p2_out
+                if m:
+                    model_used = m
+                completed += 1
+                if on_batch_done:
+                    on_batch_done(completed, total_steps, model_used)
+        else:
+            final_chunks = pass1_chunks
 
-        for b_idx, p1_chunk in enumerate(pass1_chunks):
-            prev_ar_tail = ""
-            if b_idx > 0 and final_chunks[b_idx - 1]:
-                prev_ar_tail = _extract_tail_context(final_chunks[b_idx - 1][-1].get("arabic_translation", ""))
-            p2_out, m = _run_pass2_batch(b_idx, p1_chunk, prev_ar_tail, use_key, error_sink)
-            final_chunks[b_idx] = p2_out
+        for tbl_blk in table_blocks:
+            t_seg, m = _run_table_job(tbl_blk, use_key, error_sink)
+            table_segments_map[t_seg["id"]] = t_seg
             if m:
                 model_used = m
             completed += 1
             if on_batch_done:
                 on_batch_done(completed, total_steps, model_used)
 
-        return _strip_internal_fields(final_chunks), model_used
+        return _finalize_ordered(final_chunks, table_segments_map), model_used
 
+    # Parallel multi-key execution
     key_pool = queue.Queue()
     for k in keys:
         key_pool.put(k)
 
     all_errors = []
-    completed = 0
-    model_used = ""
-    pass1_chunks = [None] * total_batches
+    pass1_chunks = [None] * total_text_batches
 
     def _pass1_worker(b_idx, batch):
         my_key = key_pool.get()
         local_errs = []
         try:
             out, m = _run_pass1_batch(b_idx, batch, my_key, local_errs)
-            return b_idx, out, m, local_errs
+            return ("text", b_idx, out, m, local_errs)
         finally:
             key_pool.put(my_key)
 
-    with ThreadPoolExecutor(max_workers=min(len(keys), total_batches)) as executor:
+    def _table_worker(tbl_blk):
+        my_key = key_pool.get()
+        local_errs = []
+        try:
+            t_seg, m = _run_table_job(tbl_blk, my_key, local_errs)
+            return ("table", t_seg["id"], t_seg, m, local_errs)
+        finally:
+            key_pool.put(my_key)
+
+    max_workers_p1 = min(len(keys), max(total_text_batches + total_table_jobs, 1))
+    with ThreadPoolExecutor(max_workers=max_workers_p1) as executor:
         futures = [executor.submit(_pass1_worker, idx, batch) for idx, batch in enumerate(batches)]
+        futures.extend(executor.submit(_table_worker, tb) for tb in table_blocks)
         for fut in as_completed(futures):
-            b_idx, out, m, errs = fut.result()
-            pass1_chunks[b_idx] = out
+            kind, key_id, payload_res, m, errs = fut.result()
+            if kind == "text":
+                pass1_chunks[key_id] = payload_res
+            else:
+                table_segments_map[key_id] = payload_res
             if m:
                 model_used = m
             all_errors.extend(errs)
@@ -1683,12 +2940,12 @@ def run_translator_ai_pipeline(
             if on_batch_done:
                 on_batch_done(completed, total_steps, model_used)
 
-    if not auto_polish:
+    if not auto_polish or total_text_batches == 0:
         if all_errors:
             _record_error(all_errors[-1], error_sink)
-        return _strip_internal_fields(pass1_chunks), model_used
+        return _finalize_ordered(pass1_chunks, table_segments_map), model_used
 
-    final_chunks = [None] * total_batches
+    final_chunks = [None] * total_text_batches
 
     def _pass2_worker(b_idx, p1_chunk, prev_ar_tail):
         my_key = key_pool.get()
@@ -1699,7 +2956,7 @@ def run_translator_ai_pipeline(
         finally:
             key_pool.put(my_key)
 
-    with ThreadPoolExecutor(max_workers=min(len(keys), total_batches)) as executor:
+    with ThreadPoolExecutor(max_workers=min(len(keys), total_text_batches)) as executor:
         futures = []
         for idx, p1_chunk in enumerate(pass1_chunks):
             prev_ar_tail = ""
@@ -1719,7 +2976,8 @@ def run_translator_ai_pipeline(
     if all_errors:
         _record_error(all_errors[-1], error_sink)
 
-    return _strip_internal_fields(final_chunks), model_used
+    return _finalize_ordered(final_chunks, table_segments_map), model_used
+
 
 def run_reviewer_ai_pipeline(
     paras,
@@ -1730,30 +2988,22 @@ def run_reviewer_ai_pipeline(
     on_batch_done=None,
     error_sink=None,
 ):
-    """Returns list of reviewer segments ready for side-by-side Diff workspace."""
+    """Returns list of block-aware reviewer segments ready for side-by-side Diff workspace."""
     models = models or get_filtered_live_models()
     keys = api_keys if api_keys is not None else get_api_key_list()
     if not keys:
         _record_error("No Gemini API keys configured.", error_sink)
         return []
 
-    has_arabic = any(re.search(r"[\u0600-\u06FF]", p.get("text", "")) for p in paras)
+    has_arabic = any(_block_has_arabic(p) for p in (paras or []))
+    draft_segments = []
 
     if not has_arabic:
         reusable = bool(existing_trans_segments and summarize_segments(existing_trans_segments)[0] == "ready")
-        if reusable:
-            draft_segments = [
-                {
-                    "id": seg.get("id", idx + 1),
-                    "english": seg.get("english", ""),
-                    "arabic": seg.get("user_arabic", ""),
-                    "glossary_notes": seg.get("glossary_notes", ""),
-                }
-                for idx, seg in enumerate(existing_trans_segments)
-            ]
-        else:
+        source_segs = existing_trans_segments
+        if not reusable:
             # Safeguard: auto_polish=False here prevents a redundant 3-pass run since Review serves as Pass 2
-            trans_segs, _ = run_translator_ai_pipeline(
+            source_segs, _ = run_translator_ai_pipeline(
                 paras,
                 glossary_pairs,
                 models=models,
@@ -1761,40 +3011,93 @@ def run_reviewer_ai_pipeline(
                 error_sink=error_sink,
                 auto_polish=False,
             )
-            draft_segments = [
-                {
-                    "id": seg["id"],
-                    "english": seg.get("english", ""),
-                    "arabic": seg.get("user_arabic", ""),
-                    "glossary_notes": seg.get("glossary_notes", ""),
-                }
-                for seg in trans_segs
-            ]
+
+        for idx, seg in enumerate(source_segs or []):
+            btype = _normalize_block_type(seg)
+            item = {
+                "id": seg.get("id", idx + 1),
+                "block_type": btype,
+                "english": seg.get("english", ""),
+                "arabic": seg.get("user_arabic", ""),
+                "glossary_notes": seg.get("glossary_notes", ""),
+            }
+            if btype == "table":
+                item["table_rows"] = seg.get("table_rows") or []
+                item["arabic_table_rows"] = seg.get("user_table_rows") or seg.get("arabic_table_rows") or []
+                item["num_rows"] = seg.get("num_rows", len(item["table_rows"]))
+                item["num_cols"] = seg.get("num_cols", max((len(r) for r in item["table_rows"]), default=0))
+                item["has_merged_cells"] = bool(seg.get("has_merged_cells", False))
+                if item["arabic_table_rows"] and not item["arabic"]:
+                    item["arabic"] = mirror_table_rows_to_text(item["arabic_table_rows"])
+            draft_segments.append(item)
     else:
         aligned = smart_align(paras)
-        draft_segments = []
         for s in aligned:
-            if s.get("arabic") == "[MISSING ARABIC TRANSLATION]" and s.get("english") != "[MISSING ENGLISH SOURCE]":
-                tr_res = translate_with_ai(
-                    s.get("english", ""),
-                    glossary_pairs,
-                    models=models,
-                    api_key=keys[0],
-                    error_sink=error_sink,
-                    auto_polish=False,
-                )
-                s["arabic"] = tr_res.get("arabic_translation", "")
-            if s.get("arabic") and s.get("arabic") != "[MISSING ARABIC TRANSLATION]":
-                draft_segments.append({
-                    "id": s["id"],
-                    "english": s.get("english", ""),
-                    "arabic": s.get("arabic", ""),
-                    "glossary_notes": "",
-                })
+            btype = _normalize_block_type(s)
+            if btype == "table":
+                src_rows = s.get("table_rows") or []
+                ar_rows = s.get("arabic_table_rows") or []
+                if src_rows and not _table_rows_all_complete(src_rows, ar_rows):
+                    tr_t = translate_table_with_ai(
+                        src_rows,
+                        glossary_pairs,
+                        models=models,
+                        api_key=keys[0],
+                        error_sink=error_sink,
+                        auto_polish=False,
+                    )
+                    if not ar_rows:
+                        ar_rows = tr_t.get("user_table_rows") or []
+                    else:
+                        fitted = _fit_table_rows_to_shape(src_rows, ar_rows)
+                        filled = tr_t.get("user_table_rows") or []
+                        if _table_rows_shape_valid(src_rows, filled):
+                            for r_i in range(len(src_rows)):
+                                for c_i in range(len(src_rows[r_i])):
+                                    if not _cell_is_complete(src_rows[r_i][c_i], fitted[r_i][c_i]):
+                                        fitted[r_i][c_i] = filled[r_i][c_i]
+                        ar_rows = fitted
+                mirrored = mirror_table_rows_to_text(ar_rows)
+                if src_rows or ar_rows:
+                    draft_segments.append({
+                        "id": s["id"],
+                        "block_type": "table",
+                        "english": s.get("english", "") or mirror_table_rows_to_text(src_rows),
+                        "arabic": mirrored,
+                        "table_rows": src_rows,
+                        "arabic_table_rows": ar_rows,
+                        "num_rows": s.get("num_rows", len(src_rows)),
+                        "num_cols": s.get("num_cols", max((len(r) for r in src_rows), default=0)),
+                        "has_merged_cells": bool(s.get("has_merged_cells", False)),
+                        "glossary_notes": "",
+                    })
+            else:
+                if s.get("arabic") == "[MISSING ARABIC TRANSLATION]" and s.get("english") != "[MISSING ENGLISH SOURCE]":
+                    tr_res = translate_with_ai(
+                        s.get("english", ""),
+                        glossary_pairs,
+                        models=models,
+                        api_key=keys[0],
+                        error_sink=error_sink,
+                        auto_polish=False,
+                        block_type=btype,
+                    )
+                    s["arabic"] = tr_res.get("arabic_translation", "")
+                if s.get("arabic") and s.get("arabic") != "[MISSING ARABIC TRANSLATION]":
+                    draft_segments.append({
+                        "id": s["id"],
+                        "block_type": btype,
+                        "english": s.get("english", ""),
+                        "arabic": s.get("arabic", ""),
+                        "glossary_notes": "",
+                    })
 
-    rev_batches = build_word_budget_batches(draft_segments, lambda x: x.get("english", ""), TARGET_REVIEW_WORDS, MAX_REVIEW_PARAS)
-    if not rev_batches:
+    if not draft_segments:
         return []
+
+    text_drafts = [d for d in draft_segments if _normalize_block_type(d) != "table"]
+    table_drafts = [d for d in draft_segments if _normalize_block_type(d) == "table"]
+    rev_batches = build_word_budget_batches(text_drafts, lambda x: x.get("english", ""), TARGET_REVIEW_WORDS, MAX_REVIEW_PARAS)
 
     article_brief = extract_article_brief(
         [d.get("english", "") for d in draft_segments],
@@ -1802,6 +3105,8 @@ def run_reviewer_ai_pipeline(
         api_key=keys[0],
         error_sink=error_sink,
     )
+
+    total_jobs = max(len(rev_batches) + len(table_drafts), 1)
 
     def _run_rev_batch(b_idx, r_batch, key_to_use, local_errs=None):
         prev_ar_tail = ""
@@ -1834,6 +3139,7 @@ def run_reviewer_ai_pipeline(
             notes_suffix = f" | {d_seg.get('glossary_notes', '')}" if d_seg.get("glossary_notes") else ""
             out.append({
                 "id": seg_id,
+                "block_type": _normalize_block_type(d_seg),
                 "status": status,
                 "english": d_seg.get("english", ""),
                 "original_arabic": d_seg.get("arabic", ""),
@@ -1844,14 +3150,74 @@ def run_reviewer_ai_pipeline(
             })
         return out, used_m
 
-    if len(keys) == 1 or len(rev_batches) == 1:
-        processed_results = []
+    def _run_rev_table(t_seg, key_to_use, local_errs=None):
+        src_rows = t_seg.get("table_rows") or []
+        orig_rows = t_seg.get("arabic_table_rows") or []
+        res = review_table_with_ai(
+            src_rows=src_rows,
+            orig_ar_rows=orig_rows,
+            glossary_pairs=glossary_pairs,
+            models=models,
+            api_key=key_to_use,
+            error_sink=local_errs,
+            article_brief=article_brief,
+        )
+        orig_final = res.get("original_table_rows") or orig_rows
+        sug_final = res.get("suggested_table_rows") or orig_final
+        user_final = res.get("user_table_rows") or [list(r) for r in sug_final]
+        mirrored_orig = mirror_table_rows_to_text(orig_final)
+        mirrored_sug = mirror_table_rows_to_text(sug_final)
+        status = _normalize_review_status(res.get("status", "minor_edits"))
+        notes_suffix = f" | {t_seg.get('glossary_notes', '')}" if t_seg.get("glossary_notes") else ""
+        out_seg = {
+            "id": int(t_seg.get("id", 0)),
+            "block_type": "table",
+            "status": status,
+            "english": t_seg.get("english", "") or mirror_table_rows_to_text(src_rows),
+            "table_rows": src_rows,
+            "original_table_rows": orig_final,
+            "suggested_table_rows": sug_final,
+            "user_table_rows": user_final,
+            "num_rows": t_seg.get("num_rows", len(src_rows)),
+            "num_cols": t_seg.get("num_cols", max((len(r) for r in src_rows), default=0)),
+            "has_merged_cells": bool(t_seg.get("has_merged_cells", False)),
+            "original_arabic": mirrored_orig,
+            "suggested_arabic": mirrored_sug,
+            "user_arabic": mirrored_sug,
+            "reasoning": res.get("reasoning", "") + notes_suffix,
+            "is_approved": status == "perfect" and _table_rows_all_complete(src_rows, user_final),
+        }
+        return out_seg, res.get("model_used", "")
+
+    def _assemble_review(text_chunks, table_map):
+        by_id = {}
+        for chunk in text_chunks:
+            if not chunk:
+                continue
+            for seg in chunk:
+                by_id[seg["id"]] = seg
+        for tid, tseg in table_map.items():
+            by_id[tid] = tseg
+        return [by_id[d["id"]] for d in draft_segments if d["id"] in by_id]
+
+    table_rev_map = {}
+    completed = 0
+
+    if len(keys) == 1 or total_jobs == 1:
+        text_outputs = []
         for idx, r_batch in enumerate(rev_batches):
             out, m = _run_rev_batch(idx, r_batch, keys[0], error_sink)
-            processed_results.extend(out)
+            text_outputs.append(out)
+            completed += 1
             if on_batch_done:
-                on_batch_done(idx + 1, len(rev_batches), m)
-        return processed_results
+                on_batch_done(completed, total_jobs, m)
+        for t_seg in table_drafts:
+            t_out, m = _run_rev_table(t_seg, keys[0], error_sink)
+            table_rev_map[t_out["id"]] = t_out
+            completed += 1
+            if on_batch_done:
+                on_batch_done(completed, total_jobs, m)
+        return _assemble_review(text_outputs, table_rev_map)
 
     key_pool = queue.Queue()
     for k in keys:
@@ -1862,27 +3228,40 @@ def run_reviewer_ai_pipeline(
         local_errs = []
         try:
             out, m = _run_rev_batch(b_idx, r_batch, my_key, local_errs)
-            return b_idx, out, m, local_errs
+            return ("text", b_idx, out, m, local_errs)
+        finally:
+            key_pool.put(my_key)
+
+    def _rev_table_worker(t_seg):
+        my_key = key_pool.get()
+        local_errs = []
+        try:
+            out, m = _run_rev_table(t_seg, my_key, local_errs)
+            return ("table", out["id"], out, m, local_errs)
         finally:
             key_pool.put(my_key)
 
     ordered_outputs = [None] * len(rev_batches)
-    completed = 0
     all_errors = []
-    with ThreadPoolExecutor(max_workers=min(len(keys), len(rev_batches))) as executor:
+    with ThreadPoolExecutor(max_workers=min(len(keys), total_jobs)) as executor:
         futures = [executor.submit(_rev_worker, idx, rb) for idx, rb in enumerate(rev_batches)]
+        futures.extend(executor.submit(_rev_table_worker, ts) for ts in table_drafts)
         for fut in as_completed(futures):
-            b_idx, out, m, errs = fut.result()
-            ordered_outputs[b_idx] = out
+            kind, key_id, out, m, errs = fut.result()
+            if kind == "text":
+                ordered_outputs[key_id] = out
+            else:
+                table_rev_map[key_id] = out
             all_errors.extend(errs)
             completed += 1
             if on_batch_done:
-                on_batch_done(completed, len(rev_batches), m)
+                on_batch_done(completed, total_jobs, m)
 
     if all_errors:
         _record_error(all_errors[-1], error_sink)
 
-    return [seg for chunk in ordered_outputs if chunk for seg in chunk]
+    return _assemble_review(ordered_outputs, table_rev_map)
+
 
 def retry_incomplete_segments(
     segments,
@@ -1895,7 +3274,11 @@ def retry_incomplete_segments(
 ):
     missing = [
         idx for idx, seg in enumerate(segments)
-        if not is_segment_complete(seg) and seg.get("english") not in ["", "[MISSING ENGLISH SOURCE]"]
+        if not is_segment_complete(seg)
+        and (
+            _normalize_block_type(seg) == "table"
+            or seg.get("english") not in ["", "[MISSING ENGLISH SOURCE]"]
+        )
     ]
     if not missing:
         return segments
@@ -1911,6 +3294,7 @@ def retry_incomplete_segments(
 
     for step, idx in enumerate(missing):
         item = segments[idx]
+        btype = _normalize_block_type(item)
         eng_text = item.get("english", "")
         chosen_key = api_key or _get_next_api_key_threadsafe()
         prev_ctx = ""
@@ -1925,7 +3309,97 @@ def retry_incomplete_segments(
             prev_ctx = "\n".join(ctx_parts)
 
         used_m = ""
-        if mode == "Translator Mode":
+        if btype == "table":
+            src_rows = item.get("table_rows") or []
+            if src_rows:
+                if mode == "Translator Mode":
+                    existing_ar = item.get("user_table_rows") or []
+                    if _table_rows_shape_valid(src_rows, existing_ar) and any(
+                        _cell_is_complete(en_c, ar_c)
+                        for s_r, a_r in zip(src_rows, existing_ar)
+                        for en_c, ar_c in zip(s_r, a_r)
+                        if _clean_cell_text(en_c)
+                    ):
+                        # Retry ONLY incomplete table rows/cells cleanly
+                        header_en = src_rows[0]
+                        for r_i, s_row in enumerate(src_rows):
+                            header_ar = existing_ar[0] if r_i > 0 else []
+                            row_complete = all(
+                                _cell_is_complete(en_c, ar_c) for en_c, ar_c in zip(s_row, existing_ar[r_i])
+                            )
+                            if not row_complete:
+                                fixed_row, m_row = _translate_table_row_with_ai(
+                                    row_idx=r_i,
+                                    row_cells=s_row,
+                                    header_row_en=header_en,
+                                    header_row_ar=header_ar,
+                                    glossary_pairs=glossary_pairs,
+                                    models=active_models,
+                                    api_key=chosen_key,
+                                    error_sink=error_sink,
+                                    article_brief=article_brief,
+                                    prev_context=prev_ctx,
+                                )
+                                for c_i, en_c in enumerate(s_row):
+                                    if not _cell_is_complete(en_c, existing_ar[r_i][c_i]) and fixed_row[c_i]:
+                                        existing_ar[r_i][c_i] = fixed_row[c_i]
+                                if m_row:
+                                    used_m = m_row
+                        mirrored = mirror_table_rows_to_text(existing_ar)
+                        item["arabic_table_rows"] = [list(r) for r in existing_ar]
+                        item["user_table_rows"] = [list(r) for r in existing_ar]
+                        item["arabic_translation"] = mirrored
+                        item["user_arabic"] = mirrored
+                        item["glossary_notes"] = compute_local_glossary_notes(
+                            mirror_table_rows_to_text(src_rows), glossary_pairs
+                        )
+                    else:
+                        tr_res = translate_table_with_ai(
+                            src_rows,
+                            glossary_pairs,
+                            models=active_models,
+                            api_key=chosen_key,
+                            error_sink=error_sink,
+                            article_brief=article_brief,
+                            prev_context=prev_ctx,
+                            auto_polish=True,
+                        )
+                        used_m = tr_res.get("model_used", "")
+                        ar_rows = tr_res.get("user_table_rows") or []
+                        mirrored = mirror_table_rows_to_text(ar_rows)
+                        if mirrored:
+                            item["arabic_table_rows"] = tr_res.get("arabic_table_rows") or ar_rows
+                            item["user_table_rows"] = ar_rows
+                            item["arabic_translation"] = mirrored
+                            item["user_arabic"] = mirrored
+                            item["glossary_notes"] = tr_res.get("glossary_notes", "None")
+                else:
+                    orig_rows = item.get("original_table_rows") or item.get("user_table_rows") or []
+                    rev_res = review_table_with_ai(
+                        src_rows=src_rows,
+                        orig_ar_rows=orig_rows,
+                        glossary_pairs=glossary_pairs,
+                        models=active_models,
+                        api_key=chosen_key,
+                        error_sink=error_sink,
+                        article_brief=article_brief,
+                        prev_context=prev_ctx,
+                    )
+                    used_m = rev_res.get("model_used", "")
+                    orig_f = rev_res.get("original_table_rows") or orig_rows
+                    sug_f = rev_res.get("suggested_table_rows") or orig_f
+                    user_f = rev_res.get("user_table_rows") or [list(r) for r in sug_f]
+                    status = _normalize_review_status(rev_res.get("status", "minor_edits"))
+                    item["status"] = status
+                    item["original_table_rows"] = orig_f
+                    item["suggested_table_rows"] = sug_f
+                    item["user_table_rows"] = user_f
+                    item["original_arabic"] = mirror_table_rows_to_text(orig_f)
+                    item["suggested_arabic"] = mirror_table_rows_to_text(sug_f)
+                    item["user_arabic"] = mirror_table_rows_to_text(user_f)
+                    item["reasoning"] = rev_res.get("reasoning", "")
+                    item["is_approved"] = (status == "perfect") and _table_rows_all_complete(src_rows, user_f)
+        elif mode == "Translator Mode":
             retry_res = translate_with_ai(
                 eng_text,
                 glossary_pairs,
@@ -1935,6 +3409,7 @@ def retry_incomplete_segments(
                 article_brief=article_brief,
                 prev_context=prev_ctx,
                 auto_polish=True,
+                block_type=btype,
             )
             ar_txt = retry_res.get("arabic_translation", "").strip()
             used_m = retry_res.get("model_used", "")
@@ -1954,6 +3429,7 @@ def retry_incomplete_segments(
                     article_brief=article_brief,
                     prev_context=prev_ctx,
                     auto_polish=False,
+                    block_type=btype,
                 )
                 orig_ar = tr_res.get("arabic_translation", "").strip()
                 item["original_arabic"] = orig_ar
@@ -1980,8 +3456,9 @@ def retry_incomplete_segments(
             on_step_done(step + 1, total_missing, used_m)
     return segments
 
+
 # ==========================================
-# 10. ADMIN-ONLY BEST-QUALITY AD-HOC TRANSLATOR
+# 11. ADMIN-ONLY BEST-QUALITY AD-HOC TRANSLATOR
 # ==========================================
 def _build_admin_manual_brief(narrator_gender: str, tone_preset: str, context_hint: str) -> str:
     gender_map = {
@@ -1999,6 +3476,7 @@ def _build_admin_manual_brief(narrator_gender: str, tone_preset: str, context_hi
     if context_hint and str(context_hint).strip():
         lines.append(f"- Specific Context Note: {str(context_hint).strip()}")
     return "\n".join(lines)
+
 
 def translate_admin_adhoc_text(
     source_text: str,
@@ -2067,7 +3545,7 @@ def translate_admin_adhoc_text(
         }
 
     # Multi-paragraph full-article path (preserves paragraph alignment + cross-batch continuity)
-    para_objs = [{"text": p} for p in paras]
+    para_objs = [{"text": p, "block_type": "paragraph"} for p in paras]
     segments, model_used = run_translator_ai_pipeline(
         para_objs,
         active_glossary,
@@ -2105,6 +3583,7 @@ def translate_admin_adhoc_text(
         "audit_notes": "",
         "manual_brief": manual_brief,
     }
+
 
 def deep_polish_admin_segments(
     segments,
@@ -2166,6 +3645,7 @@ def deep_polish_admin_segments(
     pair_items = [
         {
             "id": int(s.get("id", idx + 1)),
+            "block_type": _normalize_block_type(s),
             "english": s.get("english", ""),
             "arabic_translation": s.get("arabic", ""),
             "model_used": "",
@@ -2219,6 +3699,7 @@ def deep_polish_admin_segments(
         "audit_notes": "",
         "manual_brief": manual_brief,
     }
+
 
 def test_ai_engine_sample(sample_en: str, glossary_pairs):
     """Diagnostics helper used in System Tools to verify keys, live models, and 2-Pass latency."""
