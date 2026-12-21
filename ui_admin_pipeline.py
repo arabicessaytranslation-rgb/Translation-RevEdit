@@ -17,24 +17,30 @@ from services import (
     STATUS_SUBMITTED,
     STATUS_TRANS_ASSIGNED,
     admin_force_unlock,
+    analyze_doc_structure,
     assign_task_to_sheet,
     clear_all_caches,
     extract_id_from_url,
+    extract_text_from_drive,
     fetch_assignments,
     format_role_notification_email,
+    get_doc_format_prefs,
     get_phase_from_status,
     is_task_overdue,
     list_drive_docs,
     list_drive_folders,
+    list_drive_word_files,
     parse_sheet_date,
     proxy_deploy_to_gas,
     send_bulk_system_emails,
+    set_doc_format_prefs,
     update_assignment_status,
 )
 from ui_modals import start_live_operation, trigger_result_modal
 from ui_shared import (
     build_countdown_pill_html,
     build_stage_pill_html,
+    build_structure_badge_text,
     clear_matrix_widget_keys,
     format_stage_dropdown,
     format_vol_label,
@@ -44,6 +50,26 @@ from ui_shared import (
 )
 
 DUMP_FOLDER_ID = "11A02NlrTcDmqzluBSYgur44ERiosd6GE"
+
+_DOC_PROFILE_OPTIONS = {
+    "auto": "🤖 تلقائي (Auto)",
+    "special": "📑 منسّق (Special)",
+    "typical": "📄 عادي (Typical)",
+}
+
+_TABLE_OUTPUT_OPTIONS = {
+    "native_table": "📊 جدول أصلي RTL",
+    "bullets": "• نقاط مقارنة RTL",
+}
+
+
+@st.cache_data(ttl=180)
+def _inspect_doc_structure_cached(doc_id: str) -> dict:
+    """Cached structural inspection for Pre-Dispatch badges without slowing reruns."""
+    blocks = extract_text_from_drive(doc_id, store_parent=False)
+    if not blocks:
+        return analyze_doc_structure([])
+    return analyze_doc_structure(blocks)
 
 
 def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossary_pairs_admin):
@@ -85,6 +111,17 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                     month_options = {f["name"]: f["id"] for f in month_folders}
                     sel_month = c2.selectbox("📂 2. Target Month:", list(month_options.keys()), key="dispatch_month")
                     month_id = month_options[sel_month]
+
+                    # Stray .docx detector warning banner
+                    stray_docx = list_drive_word_files(parent_id=month_id)
+                    if stray_docx:
+                        docx_names = " ، ".join(f"`{w['name']}`" for w in stray_docx)
+                        st.warning(
+                            f"⚠️ **تنبيه ملفات Word غير محوّلة (.docx):** تم رصد {len(stray_docx)} ملف بصيغة `.docx` "
+                            f"داخل هذا المجلد ({docx_names}).\n\n"
+                            "يرجى تشغيل **Prep-Bot** أو تحويلها إلى **Google Docs** أولاً حتى تظهر في قائمة التوزيع "
+                            "ويُحافظ على تنسيق الجداول والعناوين."
+                        )
 
                     docs = list_drive_docs(parent_id=month_id)
                     existing_tasks = fetch_assignments()
@@ -165,7 +202,8 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                             active_keys = get_api_key_list()
                             st.write("### ⚡ 2. الترجمة السريعة المسبقة (قبل التوزيع)")
                             st.caption(
-                                f"تقطيع ذكي آمن + مسرد مجهري ({glossary_count_admin} مصطلح) + مراجعة آلية مزدوجة (2-Pass) + توازي على {len(active_keys)} مفتاح."
+                                f"تقطيع ذكي آمن + حفظ التنسيق والجداول (RTL) + مسرد مجهري ({glossary_count_admin} مصطلح) "
+                                f"+ مراجعة آلية مزدوجة (2-Pass) + توازي على {len(active_keys)} مفتاح."
                             )
 
                             ready_to_dispatch_docs = []
@@ -228,16 +266,22 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                 is_trans_session = sess_info and sess_info.get("mode") in ["Translator Mode", ""]
                                 d_status = sess_info["draft_status"] if is_trans_session else "empty"
 
+                                doc_struct = _inspect_doc_structure_cached(d_id)
+                                struct_badge = build_structure_badge_text(doc_struct)
+                                doc_prefs = get_doc_format_prefs(d_id)
+                                cur_profile = doc_prefs.get("doc_profile", "auto")
+                                cur_tbl_out = doc_prefs.get("table_output", "native_table")
+
                                 with st.container(border=True):
-                                    p_col1, p_col2 = st.columns([4, 1.5])
+                                    p_col1, p_fmt, p_col2 = st.columns([3.5, 1.3, 1.5])
                                     if d_status == "ready":
                                         p_col1.markdown(
                                             f"✅ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
-                                            f"`مترجمة وجاهزة ({sess_info['total_count']} فقرة)`"
+                                            f"`{struct_badge}` &nbsp; `مترجمة وجاهزة ({sess_info['total_count']} فقرة)`"
                                         )
                                         with p_col2.popover("👁️ معاينة", use_container_width=True):
                                             segs_preview = sess_info.get("segments", [])
-                                            st.caption(f"أول 5 فقرات من أصل {len(segs_preview)}:")
+                                            st.caption(f"أول 5 عناصر من أصل {len(segs_preview)}:")
                                             for seg in segs_preview[:5]:
                                                 st.markdown(f"**#{seg.get('id')}:** {seg.get('user_arabic', '')}")
                                                 st.divider()
@@ -245,7 +289,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                         done_c, tot_c = sess_info["done_count"], sess_info["total_count"]
                                         p_col1.markdown(
                                             f"⚠️ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
-                                            f"`ترجمة ناقصة ({done_c}/{tot_c} فقرة)`"
+                                            f"`{struct_badge}` &nbsp; `ترجمة ناقصة ({done_c}/{tot_c} فقرة)`"
                                         )
                                         if p_col2.button(
                                             "🔄 إكمال الناقص",
@@ -269,7 +313,8 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                             )
                                     else:
                                         p_col1.markdown(
-                                            f"⚪ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; `غير مترجمة بعد`"
+                                            f"⚪ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
+                                            f"`{struct_badge}` &nbsp; `غير مترجمة بعد`"
                                         )
                                         if p_col2.button(
                                             "⚡ ترجم المقالة",
@@ -289,6 +334,45 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                                 close_label="✅ إغلاق وتحديث القائمة",
                                                 keep_dispatch_open=True,
                                             )
+
+                                    # Compact Format Override Popover
+                                    with p_fmt.popover("⚙️ التنسيق", use_container_width=True):
+                                        st.caption(
+                                            f"المكتشف: {struct_badge} "
+                                            f"({doc_struct.get('headings', 0)} عنوان | "
+                                            f"{doc_struct.get('lists', 0)} قائمة | "
+                                            f"{doc_struct.get('tables', 0)} جدول)"
+                                        )
+                                        prof_keys = list(_DOC_PROFILE_OPTIONS.keys())
+                                        new_prof = st.selectbox(
+                                            "نمط المقالة:",
+                                            prof_keys,
+                                            index=prof_keys.index(cur_profile) if cur_profile in prof_keys else 0,
+                                            format_func=lambda k: _DOC_PROFILE_OPTIONS[k],
+                                            key=f"fmt_prof_{d_uid}",
+                                        )
+                                        tbl_keys = list(_TABLE_OUTPUT_OPTIONS.keys())
+                                        new_tbl = st.selectbox(
+                                            "إخراج الجداول في Drive:",
+                                            tbl_keys,
+                                            index=tbl_keys.index(cur_tbl_out) if cur_tbl_out in tbl_keys else 0,
+                                            format_func=lambda k: _TABLE_OUTPUT_OPTIONS[k],
+                                            key=f"fmt_tbl_{d_uid}",
+                                        )
+                                        if st.button(
+                                            "💾 حفظ إعدادات التنسيق",
+                                            key=f"fmt_save_{d_uid}",
+                                            use_container_width=True,
+                                        ):
+                                            st.session_state["auto_dispatch_open"] = True
+                                            ok_save = set_doc_format_prefs(
+                                                d_id, doc_profile=new_prof, table_output=new_tbl
+                                            )
+                                            if ok_save:
+                                                st.toast("تم حفظ إعدادات التنسيق للمستند.", icon="✅")
+                                                st.rerun()
+                                            else:
+                                                st.warning("⚠️ تعذّر حفظ إعدادات التنسيق (سيُستخدم الوضع التلقائي).")
 
                             st.divider()
                             st.write(
@@ -332,21 +416,13 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                             doc_stats = []
                                             for d in ready_to_dispatch_docs:
                                                 try:
-                                                    document = docs_service.documents().get(documentId=d["id"]).execute()
-                                                    content = document.get("body", {}).get("content", [])
-                                                    text_str = "".join(
-                                                        run.get("textRun", {}).get("content", "")
-                                                        for elem in content
-                                                        if "paragraph" in elem
-                                                        for run in elem["paragraph"].get("elements", [])
-                                                        if "textRun" in run
-                                                    )
+                                                    st_info = _inspect_doc_structure_cached(d["id"])
+                                                    wc_val = int(st_info.get("word_count", 0) or 0)
                                                     doc_stats.append({
                                                         "id": d["id"],
                                                         "name": d["name"],
-                                                        "wc": len(text_str.split()),
+                                                        "wc": wc_val if wc_val > 0 else 500,
                                                     })
-                                                    del document
                                                     gc.collect()
                                                 except Exception:
                                                     doc_stats.append({"id": d["id"], "name": d["name"], "wc": 500})
@@ -882,210 +958,4 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                 pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
             with st.container(border=True):
-                h_stage, h_title, h_lbl = st.columns([2.6, 5.2, 1.0])
-                stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
-                new_s = h_stage.selectbox(
-                    "المرحلة الإدارية",
-                    stage_options,
-                    index=stage_options.index(cur_status),
-                    format_func=lambda s, cs=cur_status: format_stage_dropdown(s, cs),
-                    key=f"mx_s_{uid}",
-                    label_visibility="collapsed",
-                )
-                safe_doc_name = html_lib.escape(t.get("doc_name", "Untitled"))
-                h_title.markdown(
-                    f"<div class='mx-header-bar' style='background:{bg_tint};border-right:5px solid {accent_color};'>"
-                    f"<a class='mx-title-link' href='https://docs.google.com/document/d/{d_id}/edit' target='_blank'>📄 {safe_doc_name}</a>"
-                    f"<div class='mx-pills-wrap'>{pills_html}</div>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
-                h_lbl.markdown(
-                    f"<div class='mx-article-num' style='background:{accent_color};'>المقالة {disp_num}</div>",
-                    unsafe_allow_html=True,
-                )
-
-                c_rec, c_rev, c_tr, c_lbl_vol = st.columns([2.6, 2.6, 2.6, 1.0])
-
-                row_t_opts = base_t_opts if cur_t in base_t_opts else base_t_opts + [cur_t]
-                row_r_opts = base_r_opts if cur_r in base_r_opts else base_r_opts + [cur_r]
-                row_rec_opts = base_rec_opts if cur_rec in base_rec_opts else base_rec_opts + [cur_rec]
-
-                tr_cls, tr_lbl = get_role_header_meta("Translation", cur_status, cur_phase, cur_t, cur_rec)
-                rev_cls, rev_lbl = get_role_header_meta("Review", cur_status, cur_phase, cur_t, cur_rec)
-                rec_cls, rec_lbl = get_role_header_meta("Recording", cur_status, cur_phase, cur_t, cur_rec)
-
-                with c_rec:
-                    st.markdown(f"<div class='{rec_cls}'>{rec_lbl}</div>", unsafe_allow_html=True)
-                    new_rec = st.selectbox(
-                        "المسجل",
-                        row_rec_opts,
-                        index=row_rec_opts.index(cur_rec),
-                        format_func=lambda x: format_vol_name(x, vols),
-                        key=f"mx_rec_{uid}",
-                        label_visibility="collapsed",
-                    )
-                with c_rev:
-                    st.markdown(f"<div class='{rev_cls}'>{rev_lbl}</div>", unsafe_allow_html=True)
-                    new_r = st.selectbox(
-                        "المدقق",
-                        row_r_opts,
-                        index=row_r_opts.index(cur_r),
-                        format_func=lambda x: format_vol_name(x, vols),
-                        key=f"mx_r_{uid}",
-                        label_visibility="collapsed",
-                    )
-                with c_tr:
-                    st.markdown(f"<div class='{tr_cls}'>{tr_lbl}</div>", unsafe_allow_html=True)
-                    new_t = st.selectbox(
-                        "المترجم",
-                        row_t_opts,
-                        index=row_t_opts.index(cur_t),
-                        format_func=lambda x: format_vol_name(x, vols) if x else "🤖 AI Bypass / غير معين",
-                        key=f"mx_t_{uid}",
-                        label_visibility="collapsed",
-                    )
-                with c_lbl_vol:
-                    st.markdown(
-                        "<div style='height:36px;'></div><div class='mx-row-label'>الخدم</div>",
-                        unsafe_allow_html=True,
-                    )
-
-                d_rec, d_rev, d_tr, d_lbl_date = st.columns([2.6, 2.6, 2.6, 1.0])
-                new_rec_date = d_rec.date_input(
-                    "موعد التسجيل",
-                    value=orig_rec_date,
-                    key=f"mx_recdue_{uid}",
-                    label_visibility="collapsed",
-                )
-                new_r_date = d_rev.date_input(
-                    "موعد التدقيق",
-                    value=orig_r_date,
-                    key=f"mx_rdue_{uid}",
-                    label_visibility="collapsed",
-                )
-                new_t_date = d_tr.date_input(
-                    "موعد الترجمة",
-                    value=orig_t_date,
-                    key=f"mx_tdue_{uid}",
-                    label_visibility="collapsed",
-                )
-                d_lbl_date.markdown("<div class='mx-row-label'>تاريخ التسليم</div>", unsafe_allow_html=True)
-
-                form_entries.append({
-                    "task": t,
-                    "new_s": new_s,
-                    "new_t": new_t,
-                    "new_r": new_r,
-                    "new_rec": new_rec,
-                    "orig_t_date": orig_t_date,
-                    "orig_r_date": orig_r_date,
-                    "orig_rec_date": orig_rec_date,
-                    "new_t_date": new_t_date,
-                    "new_r_date": new_r_date,
-                    "new_rec_date": new_rec_date,
-                })
-
-        save_bottom = st.form_submit_button(
-            "💾 حفظ جميع التعديلات في المصفوفة",
-            type="primary",
-            use_container_width=True,
-        )
-
-    # Processing block intentionally placed OUTSIDE st.form(...) so dialogs trigger cleanly
-    if save_top or save_bottom:
-        changed_entries = []
-        for entry in form_entries:
-            t_orig = entry["task"]
-            skip_audio = entry["new_rec"] == "SKIP_AUDIO"
-            changed = (
-                entry["new_s"] != t_orig.get("status", "")
-                or entry["new_t"] != t_orig.get("translator", "")
-                or entry["new_r"] != t_orig.get("reviewer", "")
-                or entry["new_rec"] != t_orig.get("recorder", "")
-                or entry["new_t_date"] != entry["orig_t_date"]
-                or entry["new_r_date"] != entry["orig_r_date"]
-                or (not skip_audio and entry["new_rec_date"] != entry["orig_rec_date"])
-                or (skip_audio and bool(t_orig.get("rec_due", "")))
-            )
-            if changed:
-                changed_entries.append(entry)
-
-        if not changed_entries:
-            trigger_result_modal(
-                level="info",
-                title="ℹ️ لا توجد تعديلات للحفظ",
-                summary="لم يتم رصد أي تعديل جديد في مصفوفة المتابعة.",
-            )
-        else:
-            start_live_operation(
-                op_type="matrix_save",
-                title=f"💾 حفظ تعديلات مصفوفة المتابعة ({len(changed_entries)} مقالة)",
-                payload={
-                    "changed_entries": changed_entries,
-                    "send_auto_emails": send_auto_emails,
-                    "vols": vols,
-                },
-                close_label="✅ إغلاق وتحديث المصفوفة",
-            )
-
-    # ---------------------------------------------------------
-    # 4. SECONDARY QUICK ACTIONS (PRE-WARM REVIEW & UNLOCK)
-    # ---------------------------------------------------------
-    review_action_tasks = []
-    for t_idx, t in filtered_tasks:
-        d_id = t.get("doc_id")
-        if get_phase_from_status(t.get("status", "")) == "Review":
-            s_info = sessions_map.get(d_id)
-            if not (s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "ready"):
-                is_part = bool(
-                    s_info and s_info.get("mode") == "Reviewer Mode" and s_info.get("draft_status") == "partial"
-                )
-                review_action_tasks.append((t_idx, t, s_info, is_part))
-
-    with st.expander(
-        "🛠️ إجراءات متقدمة (تجهيز التدقيق بالذكاء الاصطناعي / فك أقفال الجلسات)",
-        expanded=bool(review_action_tasks),
-    ):
-        if review_action_tasks:
-            st.markdown("**⚡ مقالات في مرحلة التدقيق تحتاج تجهيزاً مسبقاً:**")
-            for t_idx, t, s_info, is_part in review_action_tasks:
-                d_id = t.get("doc_id")
-                uid = f"{d_id}_{t.get('row_index', t_idx)}_{t_idx}"
-                rc1, rc2 = st.columns([4, 1.4])
-                rc1.markdown(f"📄 **{t.get('doc_name')}** — المدقق: `{format_vol_name(t.get('reviewer'), vols)}`")
-                lbl = "🔄 إكمال التدقيق" if is_part else "⚡ تجهيز التدقيق"
-                if rc2.button(lbl, key=f"prewarm_rev_{uid}", use_container_width=True):
-                    start_live_operation(
-                        op_type="ai_prewarm_review",
-                        title=f"{lbl}: {t.get('doc_name')}",
-                        payload={
-                            "doc_id": d_id,
-                            "doc_name": t.get("doc_name"),
-                            "is_part": is_part,
-                            "session_segments": list(s_info["segments"]) if s_info else None,
-                            "session_mode": s_info.get("mode", "") if s_info else "",
-                            "glossary_pairs": glossary_pairs_admin,
-                        },
-                        close_label="✅ إغلاق وتحديث المصفوفة",
-                    )
-            st.divider()
-
-        st.markdown("**🔓 فك قفل جلسة مقالة معينة (مع الحفاظ على المسودة):**")
-        u1, u2 = st.columns([4, 1.4])
-        unlock_options = {
-            f"{t.get('doc_name')} (Row {t.get('row_index')})": t.get("doc_id") for _, t in filtered_tasks
-        }
-        sel_unlock_lbl = u1.selectbox(
-            "اختر المقالة لفك قفلها:",
-            list(unlock_options.keys()),
-            key="quick_unlock_sel",
-            label_visibility="collapsed",
-        )
-        if u2.button("🔓 فك القفل الآن", key="quick_unlock_btn", use_container_width=True):
-            admin_force_unlock(unlock_options[sel_unlock_lbl])
-            trigger_result_modal(
-                level="success",
-                title="🔓 تم فك قفل الجلسة",
-                summary=f"تم فك قفل الجلسة لـ '{sel_unlock_lbl}' مع الحفاظ الكامل على المسودة المحفوظة.",
-            )
+                h_stage, h_title, h_lbl = st.columns([2.6
