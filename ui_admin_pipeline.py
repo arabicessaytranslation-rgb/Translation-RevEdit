@@ -62,10 +62,15 @@ _TABLE_OUTPUT_OPTIONS = {
     "bullets": "• نقاط مقارنة RTL",
 }
 
+_CLEAN_PDF_OPTIONS = {
+    "off": "⛔ معطّل (النص كما هو)",
+    "on": "🧹 مفعّل (دمج الأسطر المكسورة)",
+}
+
 
 @st.cache_data(ttl=180)
 def _inspect_doc_structure_cached(doc_id: str) -> dict:
-    """Cached structural inspection for Pre-Dispatch badges without slowing reruns."""
+    """Cached structural & PDF broken-line inspection for Pre-Dispatch badges."""
     blocks = extract_text_from_drive(doc_id, store_parent=False)
     if not blocks:
         return analyze_doc_structure([])
@@ -271,13 +276,24 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                 doc_prefs = get_doc_format_prefs(d_id)
                                 cur_profile = doc_prefs.get("doc_profile", "auto")
                                 cur_tbl_out = doc_prefs.get("table_output", "native_table")
+                                cur_clean_pdf = doc_prefs.get("clean_pdf_breaks", "off")
+                                has_broken_pdf = bool(doc_struct.get("has_broken_lines"))
+
+                                pdf_badge = ""
+                                if has_broken_pdf:
+                                    if cur_clean_pdf == "on":
+                                        pdf_badge = " &nbsp; `🧹 تنظيف PDF مفعّل`"
+                                    else:
+                                        pdf_badge = " &nbsp; `⚠️ أسطر مكسورة (PDF)`"
+                                elif cur_clean_pdf == "on":
+                                    pdf_badge = " &nbsp; `🧹 تنظيف PDF مفعّل`"
 
                                 with st.container(border=True):
                                     p_col1, p_fmt, p_col2 = st.columns([3.5, 1.3, 1.5])
                                     if d_status == "ready":
                                         p_col1.markdown(
                                             f"✅ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
-                                            f"`{struct_badge}` &nbsp; `مترجمة وجاهزة ({sess_info['total_count']} فقرة)`"
+                                            f"`{struct_badge}`{pdf_badge} &nbsp; `مترجمة وجاهزة ({sess_info['total_count']} فقرة)`"
                                         )
                                         with p_col2.popover("👁️ معاينة", use_container_width=True):
                                             segs_preview = sess_info.get("segments", [])
@@ -289,7 +305,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                         done_c, tot_c = sess_info["done_count"], sess_info["total_count"]
                                         p_col1.markdown(
                                             f"⚠️ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
-                                            f"`{struct_badge}` &nbsp; `ترجمة ناقصة ({done_c}/{tot_c} فقرة)`"
+                                            f"`{struct_badge}`{pdf_badge} &nbsp; `ترجمة ناقصة ({done_c}/{tot_c} فقرة)`"
                                         )
                                         if p_col2.button(
                                             "🔄 إكمال الناقص",
@@ -314,7 +330,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                     else:
                                         p_col1.markdown(
                                             f"⚪ **[{d_name}](https://docs.google.com/document/d/{d_id}/edit)** &nbsp; "
-                                            f"`{struct_badge}` &nbsp; `غير مترجمة بعد`"
+                                            f"`{struct_badge}`{pdf_badge} &nbsp; `غير مترجمة بعد`"
                                         )
                                         if p_col2.button(
                                             "⚡ ترجم المقالة",
@@ -335,14 +351,27 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                                 keep_dispatch_open=True,
                                             )
 
-                                    # Compact Format Override Popover
-                                    with p_fmt.popover("⚙️ التنسيق", use_container_width=True):
+                                    # Compact Format & Broken-Line Override Popover
+                                    fmt_btn_label = "⚙️ التنسيق ⚠️" if (has_broken_pdf and cur_clean_pdf != "on") else "⚙️ التنسيق"
+                                    with p_fmt.popover(fmt_btn_label, use_container_width=True):
                                         st.caption(
                                             f"المكتشف: {struct_badge} "
                                             f"({doc_struct.get('headings', 0)} عنوان | "
                                             f"{doc_struct.get('lists', 0)} قائمة | "
                                             f"{doc_struct.get('tables', 0)} جدول)"
                                         )
+                                        if has_broken_pdf:
+                                            st.warning(
+                                                f"⚠️ تم رصد **{doc_struct.get('broken_lines', 0)} سطر مكسور (PDF)**.\n\n"
+                                                f"عند التفعيل ستتحول المقالة من `{doc_struct.get('total_blocks', 0)}` سطر "
+                                                f"إلى `{doc_struct.get('cleaned_block_count', 0)}` فقرة متصلة دون تعديل الملف الأصلي."
+                                            )
+                                            previews = doc_struct.get("broken_preview") or []
+                                            if previews:
+                                                st.caption("👁️ معاينة أول الفقرات بعد الدمج:")
+                                                for p_idx, snip in enumerate(previews[:3], start=1):
+                                                    st.markdown(f"> **{p_idx}.** {html_lib.escape(snip)}")
+
                                         prof_keys = list(_DOC_PROFILE_OPTIONS.keys())
                                         new_prof = st.selectbox(
                                             "نمط المقالة:",
@@ -359,6 +388,14 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                             format_func=lambda k: _TABLE_OUTPUT_OPTIONS[k],
                                             key=f"fmt_tbl_{d_uid}",
                                         )
+                                        pdf_keys = list(_CLEAN_PDF_OPTIONS.keys())
+                                        new_pdf = st.selectbox(
+                                            "تنظيف أسطر PDF المكسورة:",
+                                            pdf_keys,
+                                            index=pdf_keys.index(cur_clean_pdf) if cur_clean_pdf in pdf_keys else 0,
+                                            format_func=lambda k: _CLEAN_PDF_OPTIONS[k],
+                                            key=f"fmt_pdf_{d_uid}",
+                                        )
                                         if st.button(
                                             "💾 حفظ إعدادات التنسيق",
                                             key=f"fmt_save_{d_uid}",
@@ -366,7 +403,10 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                         ):
                                             st.session_state["auto_dispatch_open"] = True
                                             ok_save = set_doc_format_prefs(
-                                                d_id, doc_profile=new_prof, table_output=new_tbl
+                                                d_id,
+                                                doc_profile=new_prof,
+                                                table_output=new_tbl,
+                                                clean_pdf_breaks=new_pdf,
                                             )
                                             if ok_save:
                                                 st.toast("تم حفظ إعدادات التنسيق للمستند.", icon="✅")
