@@ -58,7 +58,12 @@ ADMIN_STAGES = [
 
 VALID_DOC_PROFILES = {"auto", "typical", "special"}
 VALID_TABLE_OUTPUTS = {"native_table", "bullets"}
-DEFAULT_FORMAT_PREFS = {"doc_profile": "auto", "table_output": "native_table"}
+VALID_CLEAN_PDF_MODES = {"off", "on"}
+DEFAULT_FORMAT_PREFS = {
+    "doc_profile": "auto",
+    "table_output": "native_table",
+    "clean_pdf_breaks": "off",
+}
 
 _NUMBERED_GLYPH_TYPES = {
     "DECIMAL",
@@ -79,6 +84,27 @@ _HEADING_STYLE_MAP = {
 _THREAD_LOCAL = threading.local()
 _EMAIL_REGEX = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 _MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+_TERMINAL_PUNCT_RE = re.compile(r'(?:(?<!\.)\.|[!؟\?:])[»”"\'\)\]]*$')
+_CONTINUATION_END_RE = re.compile(r"(?:\.\.\.|…|[,،؛;\-–—])\s*$")
+_LIST_OR_SIG_START_RE = re.compile(r"^\s*(?:\d+[\.\)\-]|[-–—•●◦▪▫])\s*")
+
+_EN_DANGLING_WORDS = {
+    "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "with",
+    "from", "into", "and", "or", "but", "as", "while", "that", "which",
+    "who", "my", "his", "her", "our", "their", "your", "was", "were",
+    "is", "are", "be", "had", "have", "has", "not", "only", "even",
+    "both", "very", "so", "than", "then", "because", "when", "where",
+    "about", "through", "between", "without", "within", "after", "before",
+}
+
+_AR_DANGLING_WORDS = {
+    "و", "في", "على", "عن", "إلى", "الى", "من", "مع", "أن", "ان", "إن",
+    "كان", "كانت", "كنت", "أما", "اما", "وبينما", "بينما", "لأن", "لان",
+    "حتى", "ثم", "أو", "او", "بل", "لكن", "غير", "منذ", "خلال", "نحو",
+    "تجاه", "ضد", "بين", "عند", "لذا", "هذا", "هذه", "تلك", "ذلك",
+    "أنا", "انا", "هو", "هي", "نحن", "هم", "قد", "لقد", "ما", "لا",
+    "لم", "لن", "زلت", "التي", "الذي", "الذين", "اللواتي",
+}
 
 
 # ==========================================
@@ -1086,7 +1112,7 @@ def clear_all_sessions():
 
 
 # ==========================================
-# 7. GOOGLE DRIVE, FORMAT PREFS & TYPED BLOCK EXTRACTION
+# 7. GOOGLE DRIVE, FORMAT PREFS & BROKEN-LINE CLEANER
 # ==========================================
 @st.cache_data(ttl=120)
 def list_drive_folders(parent_id=None):
@@ -1142,15 +1168,22 @@ def get_doc_format_prefs(file_id: str) -> dict:
         props = meta.get("appProperties") or {}
         doc_profile = str(props.get("doc_profile", "auto")).strip().lower()
         table_output = str(props.get("table_output", "native_table")).strip().lower()
+        clean_pdf_breaks = str(props.get("clean_pdf_breaks", "off")).strip().lower()
         return {
             "doc_profile": doc_profile if doc_profile in VALID_DOC_PROFILES else "auto",
             "table_output": table_output if table_output in VALID_TABLE_OUTPUTS else "native_table",
+            "clean_pdf_breaks": clean_pdf_breaks if clean_pdf_breaks in VALID_CLEAN_PDF_MODES else "off",
         }
     except Exception:
         return dict(DEFAULT_FORMAT_PREFS)
 
 
-def set_doc_format_prefs(file_id: str, doc_profile: str = None, table_output: str = None) -> bool:
+def set_doc_format_prefs(
+    file_id: str,
+    doc_profile: str = None,
+    table_output: str = None,
+    clean_pdf_breaks: str = None,
+) -> bool:
     """Persists per-document formatting preferences in Drive appProperties with safe fallback."""
     if not file_id:
         return False
@@ -1163,6 +1196,10 @@ def set_doc_format_prefs(file_id: str, doc_profile: str = None, table_output: st
         to = str(table_output).strip().lower()
         if to in VALID_TABLE_OUTPUTS:
             updates["table_output"] = to
+    if clean_pdf_breaks is not None:
+        cp = str(clean_pdf_breaks).strip().lower()
+        if cp in VALID_CLEAN_PDF_MODES:
+            updates["clean_pdf_breaks"] = cp
     if not updates:
         return True
     try:
@@ -1180,8 +1217,192 @@ def set_doc_format_prefs(file_id: str, doc_profile: str = None, table_output: st
         return False
 
 
+def _is_arabic_text(text: str) -> bool:
+    return bool(re.search(r"[\u0600-\u06FF]", str(text or "")))
+
+
+def _ends_with_dangling_word(text: str, is_arabic: bool) -> bool:
+    tokens = re.findall(r"[\u0600-\u06FF]+|[A-Za-z]+", str(text or ""))
+    if not tokens:
+        return False
+    last_tok = tokens[-1].lower()
+    if is_arabic:
+        return last_tok in _AR_DANGLING_WORDS
+    return last_tok in _EN_DANGLING_WORDS
+
+
+def _looks_like_standalone_block(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _LIST_OR_SIG_START_RE.match(s):
+        return True
+    if len(s) <= 55 and s.endswith(":"):
+        return True
+    if _find_auto_bold_leadin_end(s) > 0:
+        return True
+    return False
+
+
+def _should_merge_broken_line(
+    acc_text: str,
+    last_raw_line: str,
+    next_text: str,
+    prev_is_first: bool,
+    next_is_last_short: bool,
+) -> bool:
+    """
+    Conservative PDF hard-line-break merger:
+    - Never touches titles/headings/lists/tables/signatures or first line of a section.
+    - Never merges across language boundary or across inline lead-in labels ('Label:').
+    - Merges ONLY when previous line lacks terminal punctuation AND shows an explicit
+      continuation cue or is a long wrapped line (>= 48 chars).
+    """
+    if prev_is_first or next_is_last_short:
+        return False
+    p = str(acc_text or "").strip()
+    last_ln = str(last_raw_line or "").strip()
+    n = str(next_text or "").strip()
+    if not p or not n:
+        return False
+    ar_p = _is_arabic_text(p)
+    ar_n = _is_arabic_text(n)
+    if ar_p != ar_n:
+        return False
+    if _looks_like_standalone_block(n):
+        return False
+    if _TERMINAL_PUNCT_RE.search(p):
+        return False
+
+    # Explicit continuation signals
+    if _CONTINUATION_END_RE.search(p):
+        return True
+    if (not ar_p) and n[0].islower():
+        return True
+    if _ends_with_dangling_word(p, ar_p):
+        return True
+
+    # Long PDF-wrapped line lacking terminal punctuation
+    if len(last_ln) >= 48 or len(last_ln.split()) >= 9:
+        return True
+
+    return False
+
+
+def _rejoin_section_broken_lines(section_blocks: list) -> list:
+    if len(section_blocks) <= 1:
+        return [dict(b) if isinstance(b, dict) else b for b in section_blocks]
+
+    last_idx = len(section_blocks) - 1
+    out = []
+    last_raw_line = ""
+    prev_was_first = False
+
+    for idx, blk in enumerate(section_blocks):
+        if not isinstance(blk, dict):
+            out.append(blk)
+            last_raw_line = ""
+            prev_was_first = False
+            continue
+
+        btype = str(blk.get("block_type") or "paragraph").strip().lower()
+        txt = str(blk.get("text", "")).strip()
+
+        if not out:
+            out.append(dict(blk))
+            last_raw_line = txt
+            prev_was_first = True
+            continue
+
+        prev_blk = out[-1]
+        prev_btype = str(prev_blk.get("block_type") or "paragraph").strip().lower() if isinstance(prev_blk, dict) else ""
+        next_is_last_short = (
+            idx == last_idx
+            and len(txt) <= 45
+            and (txt.startswith(("-", "—", "–")) or "," in txt or len(txt.split()) <= 5)
+        )
+
+        if (
+            btype == "paragraph"
+            and prev_btype == "paragraph"
+            and _should_merge_broken_line(
+                prev_blk.get("text", ""),
+                last_raw_line,
+                txt,
+                prev_is_first=prev_was_first,
+                next_is_last_short=next_is_last_short,
+            )
+        ):
+            prev_blk["text"] = f"{prev_blk.get('text', '').strip()} {txt}".strip()
+            prev_blk["end"] = blk.get("end", prev_blk.get("end"))
+            last_raw_line = txt
+            prev_was_first = False
+        else:
+            out.append(dict(blk))
+            last_raw_line = txt
+            prev_was_first = False
+
+    return out
+
+
+def rejoin_broken_pdf_lines(blocks) -> list:
+    """
+    Non-destructively rejoins hard PDF line-breaks inside plain paragraph runs while
+    preserving DOC_SEPARATOR, headings, lists, tables, titles, and author signatures.
+    """
+    if not blocks:
+        return []
+    sep_idx = next(
+        (idx for idx, b in enumerate(blocks) if isinstance(b, dict) and DOC_SEPARATOR in str(b.get("text", ""))),
+        None,
+    )
+    if sep_idx is not None:
+        top_clean = _rejoin_section_broken_lines(blocks[:sep_idx])
+        sep_blk = dict(blocks[sep_idx])
+        bot_clean = _rejoin_section_broken_lines(blocks[sep_idx + 1 :])
+        return top_clean + [sep_blk] + bot_clean
+    return _rejoin_section_broken_lines(blocks)
+
+
+def detect_broken_pdf_lines(blocks) -> dict:
+    """
+    Inspects blocks without modifying Drive and reports how many broken PDF lines
+    would be rejoined if the Admin enables 'clean_pdf_breaks'.
+    """
+    blocks = blocks or []
+    sep_idx = next(
+        (idx for idx, b in enumerate(blocks) if isinstance(b, dict) and DOC_SEPARATOR in str(b.get("text", ""))),
+        None,
+    )
+    if sep_idx is not None:
+        after_sep = blocks[sep_idx + 1 :]
+        target = after_sep if after_sep else blocks[:sep_idx]
+    else:
+        target = blocks
+
+    cleaned = _rejoin_section_broken_lines(target)
+    raw_count = len(target)
+    cleaned_count = len(cleaned)
+    broken_count = max(0, raw_count - cleaned_count)
+
+    preview_snippets = []
+    for blk in cleaned[:4]:
+        if isinstance(blk, dict):
+            t = str(blk.get("text", "")).strip()
+            if t:
+                preview_snippets.append(t[:180] + ("..." if len(t) > 180 else ""))
+
+    return {
+        "has_broken_lines": broken_count >= 2,
+        "broken_count": broken_count,
+        "raw_block_count": raw_count,
+        "cleaned_block_count": cleaned_count,
+        "preview_snippets": preview_snippets,
+    }
+
+
 def analyze_doc_structure(blocks) -> dict:
-    """Counts tables, headings, and list items in a document's extracted block list."""
+    """Counts tables, headings, list items, and broken PDF line-breaks in a document."""
     blocks = blocks or []
     sep_idx = next(
         (idx for idx, b in enumerate(blocks) if DOC_SEPARATOR in str(b.get("text", ""))),
@@ -1218,6 +1439,7 @@ def analyze_doc_structure(blocks) -> dict:
             paragraphs += 1
 
     lists_total = bullets + numbered
+    pdf_info = detect_broken_pdf_lines(blocks)
     return {
         "tables": tables,
         "headings": headings,
@@ -1228,23 +1450,33 @@ def analyze_doc_structure(blocks) -> dict:
         "total_blocks": len(target_blocks),
         "word_count": word_count,
         "is_special": bool(tables > 0 or headings > 0 or lists_total > 0),
+        "broken_lines": pdf_info["broken_count"],
+        "has_broken_lines": pdf_info["has_broken_lines"],
+        "cleaned_block_count": pdf_info["cleaned_block_count"],
+        "broken_preview": pdf_info["preview_snippets"],
     }
 
 
-def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto"):
+def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto", clean_pdf_breaks: str = "off"):
     """
-    Applies the Admin's doc_profile preference:
-    - 'auto' / 'special': keeps all structured block types (titles, headings, lists, tables).
-    - 'typical': flattens headings, lists, and tables to plain paragraphs.
+    Applies the Admin's doc_profile and opt-in clean_pdf_breaks preferences:
+    - clean_pdf_breaks == 'on': runs conservative broken-line rejoining first.
+    - doc_profile == 'auto' / 'special': keeps all structured block types.
+    - doc_profile == 'typical': flattens headings, lists, and tables to plain paragraphs.
     """
     if not blocks:
         return []
+
+    working = list(blocks)
+    if str(clean_pdf_breaks or "off").strip().lower() == "on":
+        working = rejoin_broken_pdf_lines(working)
+
     prof = str(doc_profile or "auto").strip().lower()
     if prof != "typical":
-        return list(blocks)
+        return working
 
     flattened = []
-    for b in blocks:
+    for b in working:
         if not isinstance(b, dict):
             txt = str(b or "").strip()
             if txt:
@@ -1360,7 +1592,6 @@ def _parse_docs_elements(elements, doc_lists=None):
 
             if "bullet" in p_obj:
                 btype = _detect_list_block_type(p_obj.get("bullet", {}), doc_lists)
-                # Strip accidental literal bullet symbol to prevent double bullets on push
                 clean_text = re.sub(r"^[•●◦▪▫]\s*", "", raw_text).strip()
             elif named_style == "TITLE":
                 btype = "title"
@@ -1399,7 +1630,6 @@ def _parse_docs_elements(elements, doc_lists=None):
                     row_cells.append(_extract_cell_text(cell.get("content", [])))
                 table_rows.append(row_cells)
 
-            # Drop trailing/leading completely empty rows if any while keeping valid table rows
             non_empty_rows = [r for r in table_rows if any(c.strip() for c in r)]
             if not non_empty_rows:
                 continue
@@ -1663,7 +1893,6 @@ def _clear_above_separator(docs_svc, file_id: str) -> bool:
     if sep_start <= 1:
         return True
 
-    # Fast path: atomic deletion of [1, sep_start]
     try:
         docs_svc.documents().batchUpdate(
             documentId=file_id,
@@ -1677,8 +1906,6 @@ def _clear_above_separator(docs_svc, file_id: str) -> bool:
         ).execute()
         return True
     except Exception:
-        # Boundary guard fallback when a table sits right against DOC_SEPARATOR:
-        # 1) Delete any tables above DOC_SEPARATOR in reverse index order
         table_ranges = [
             (elem.get("startIndex"), elem.get("endIndex"))
             for elem in body_content
@@ -1695,7 +1922,6 @@ def _clear_above_separator(docs_svc, file_id: str) -> bool:
                     documentId=file_id, body={"requests": del_reqs}
                 ).execute()
 
-        # 2) Re-fetch separator position and clear remaining paragraphs above it
         body_after = _fetch_doc_body(docs_svc, file_id)
         sep_after = _find_separator_index(body_after)
         if sep_after is not None and sep_after > 1:
@@ -1737,7 +1963,7 @@ def _build_text_chunk_requests_at_index_1(chunk_blocks: list) -> list:
     ]
 
     cursor = 1
-    list_runs = []  # (list_type, run_start, run_end)
+    list_runs = []
     cur_list_type = None
     cur_list_start = None
     cur_list_end = None
@@ -1775,7 +2001,6 @@ def _build_text_chunk_requests_at_index_1(chunk_blocks: list) -> list:
             }
         })
 
-        # Safe auto-bold lead-in for paragraph / bullet / numbered blocks
         if btype in ("paragraph", "bullet", "numbered"):
             lead_chars = _find_auto_bold_leadin_end(text)
             if lead_chars > 0:
@@ -1789,7 +2014,6 @@ def _build_text_chunk_requests_at_index_1(chunk_blocks: list) -> list:
                         }
                     })
 
-        # Track contiguous bullet / numbered list runs for continuous numbering
         if btype in ("bullet", "numbered"):
             if cur_list_type == btype:
                 cur_list_end = p_end
@@ -1827,14 +2051,12 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
     """
     Executes the multi-pass Google Docs API build:
     - Clears above DOC_SEPARATOR (or inserts DOC_SEPARATOR buffer if missing).
-    - Pass 1: Inserts text chunks (with RTL, headings, lists, auto-bold lead-ins) and native
-      table skeletons from bottom to top at index 1.
+    - Pass 1: Inserts text chunks and native table skeletons from bottom to top at index 1.
     - Pass 2: Re-fetches live Document JSON to read exact Google-generated cell startIndex values
       and populates every cell + RIGHT_TO_LEFT + bold header row (row 0) in strictly reverse order.
     """
     sep_existed = _clear_above_separator(docs_svc, file_id)
 
-    # Group blocks into contiguous text chunks and individual table blocks
     groups = []
     cur_text_chunk = []
     native_tables_ordered = []
@@ -1852,7 +2074,6 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
         groups.append(("text", cur_text_chunk))
 
     pass1_reqs = []
-    # Insert buffer above separator (or separator + buffer when first time pushing)
     if sep_existed:
         pass1_reqs.append({
             "insertText": {
@@ -1883,7 +2104,6 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
             }
         })
 
-    # Insert groups in reverse order at index 1 (zero table-size index guessing)
     for kind, data in reversed(groups):
         if kind == "text":
             pass1_reqs.extend(_build_text_chunk_requests_at_index_1(data))
@@ -1900,7 +2120,6 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
         documentId=file_id, body={"requests": pass1_reqs}
     ).execute()
 
-    # Pass 2: Populate native table cells in strictly reverse index order
     if native_tables_ordered:
         body_after = _fetch_doc_body(docs_svc, file_id)
         sep_after = _find_separator_index(body_after)
@@ -1935,7 +2154,6 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
                         raise RuntimeError("Unable to locate startIndex for Google Docs table cell.")
                     cell_ops.append((cell_start, cell_text, r_idx == 0))
 
-        # Strictly reverse index order guarantees zero index shift across all cell writes
         cell_ops.sort(key=lambda x: x[0], reverse=True)
         pass2_reqs = []
         for cell_start, cell_text, is_header in cell_ops:
@@ -2010,7 +2228,6 @@ def push_to_drive_clean(file_id: str, finalized_paragraphs, table_output: str = 
                 _execute_structured_docs_push(docs_svc, file_id, blocks)
                 return True, "native_table"
             except Exception:
-                # Automatic safety net: clear top half and push tables as formatted RTL comparison bullets
                 fallback_blocks, _, _, _ = _normalize_blocks_for_push(
                     finalized_paragraphs, table_output="bullets"
                 )
