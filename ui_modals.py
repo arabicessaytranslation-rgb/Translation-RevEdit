@@ -9,6 +9,7 @@ import uuid
 import streamlit as st
 
 from ai_engine import (
+    diagnose_alignment,
     get_api_key_list,
     get_filtered_live_models,
     import_existing_drive_translation,
@@ -230,7 +231,17 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                     st.write(f"⚠️ تعذّرت قراءة **{d_name}** من Drive.")
                     continue
                 prefs = get_doc_format_prefs(d_id)
-                paras = apply_doc_profile_to_blocks(raw_paras, prefs.get("doc_profile", "auto"))
+                clean_pdf = prefs.get("clean_pdf_breaks", "off")
+                paras = apply_doc_profile_to_blocks(
+                    raw_paras,
+                    prefs.get("doc_profile", "auto"),
+                    clean_pdf_breaks=clean_pdf,
+                )
+                if clean_pdf == "on" and len(paras) < len(raw_paras):
+                    st.write(
+                        f"🧹 تم دمج الأسطر المكسورة (PDF) لـ **{d_name}**: "
+                        f"`{len(raw_paras)}` ➔ `{len(paras)}` عنصر."
+                    )
 
                 if _blocks_have_arabic_drive(paras):
                     imported_segs = import_existing_drive_translation(paras, glossary_pairs)
@@ -410,6 +421,7 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
 
     prog = st.progress(0.05, text=f"🔍 فحص قفل المقالة: {d_name}...")
     live_info = st.empty()
+    pdf_clean_note = ""
 
     with st.status(f"⚡ جاري ترجمة المقالة: {d_name}", expanded=True) as status_box:
         st.write("🔒 التحقق من قفل الجلسة في Google Sheets...")
@@ -438,7 +450,15 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
             }
 
         prefs = get_doc_format_prefs(d_id)
-        paras = apply_doc_profile_to_blocks(raw_paras, prefs.get("doc_profile", "auto"))
+        clean_pdf = prefs.get("clean_pdf_breaks", "off")
+        paras = apply_doc_profile_to_blocks(
+            raw_paras,
+            prefs.get("doc_profile", "auto"),
+            clean_pdf_breaks=clean_pdf,
+        )
+        if clean_pdf == "on" and len(paras) < len(raw_paras):
+            pdf_clean_note = f"🧹 **تنظيف أسطر PDF:** تم دمج الأسطر المكسورة (`{len(raw_paras)}` ➔ `{len(paras)}` عنصر)."
+            st.write(pdf_clean_note)
 
         st.write(f"🤖 بدء الترجمة المزدوجة (2-Pass) لـ {len(paras)} عنصر...")
         errs = []
@@ -493,6 +513,8 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
         f"🤖 **النموذج:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
+    if pdf_clean_note:
+        details.insert(1, pdf_clean_note)
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
 
@@ -619,6 +641,7 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
 
     prog = st.progress(0.05, text=f"🔍 فحص قفل المقالة: {d_name}...")
     live_info = st.empty()
+    align_note = ""
 
     with st.status(f"⚡ تجهيز مسودة التدقيق: {d_name}", expanded=True) as status_box:
         row_idx, locked_by = ensure_session_row_for_admin(d_id)
@@ -636,15 +659,19 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
         used_models = set()
 
         def _on_prog(cur, tot, m):
-            if m:
+            if m and not any(ch in str(m) for ch in (" ", "...")):
                 used_models.add(m)
             ratio = 0.15 + 0.75 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
-            prog.progress(min(ratio, 0.90), text=f"⚡ دفعة التدقيق {cur}/{tot} ({elapsed_now})")
-            live_info.info(
-                f"⚡ **المقالة:** {d_name}  |  **الدفعة/الفقرة:** {cur}/{tot}  |  "
-                f"**النموذج:** `{m or 'جارٍ...'}`  |  **الزمن المنقضي:** {elapsed_now}"
-            )
+            if cur == 0:
+                prog.progress(min(ratio, 0.90), text=f"⚡ {m or 'تحليل السياق...'} ({elapsed_now})")
+                live_info.info(f"⚡ **المقالة:** {d_name}  |  **الحالة:** {m or 'تحليل السياق...'}  |  **الزمن المنقضي:** {elapsed_now}")
+            else:
+                prog.progress(min(ratio, 0.90), text=f"⚡ دفعة التدقيق {cur}/{tot} ({elapsed_now})")
+                live_info.info(
+                    f"⚡ **المقالة:** {d_name}  |  **الدفعة/الفقرة:** {cur}/{tot}  |  "
+                    f"**النموذج:** `{m or 'جارٍ...'}`  |  **الزمن المنقضي:** {elapsed_now}"
+                )
 
         if is_part and session_segments:
             st.write("🔄 استكمال الفقرات الناقصة في مسودة التدقيق...")
@@ -665,7 +692,17 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
                     "details": [],
                 }
             prefs = get_doc_format_prefs(d_id)
-            paras = apply_doc_profile_to_blocks(raw_paras, prefs.get("doc_profile", "auto"))
+            paras = apply_doc_profile_to_blocks(
+                raw_paras,
+                prefs.get("doc_profile", "auto"),
+                clean_pdf_breaks=prefs.get("clean_pdf_breaks", "off"),
+            )
+
+            if _blocks_have_arabic_drive(paras):
+                align_diag = diagnose_alignment(paras)
+                if align_diag.get("warning_ar"):
+                    align_note = f"🧭 **المحاذاة الذكية:** {align_diag['warning_ar']}"
+                    st.write(align_note)
 
             st.write("🤖 تشغيل محرك التدقيق الذكي ومقارنة القاموس...")
             existing_trans = session_segments if session_mode == "Translator Mode" else None
@@ -708,6 +745,8 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
         f"🤖 **النماذج:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
+    if align_note:
+        details.insert(1, align_note)
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
 
@@ -745,6 +784,7 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
     live_info = st.empty()
     errs = []
     used_models = set()
+    extra_notes = []
 
     status_title = (
         f"⚡ جاري تجهيز الترجمة الأولية: {doc_name}"
@@ -769,7 +809,24 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
             }
 
         doc_prefs = get_doc_format_prefs(file_id)
-        paras = apply_doc_profile_to_blocks(raw_paras, doc_prefs.get("doc_profile", "auto"))
+        clean_pdf = doc_prefs.get("clean_pdf_breaks", "off")
+        paras = apply_doc_profile_to_blocks(
+            raw_paras,
+            doc_prefs.get("doc_profile", "auto"),
+            clean_pdf_breaks=clean_pdf,
+        )
+        if clean_pdf == "on" and len(paras) < len(raw_paras):
+            note_pdf = f"🧹 **تنظيف أسطر PDF:** تم دمج الأسطر المكسورة (`{len(raw_paras)}` ➔ `{len(paras)}` عنصر)."
+            extra_notes.append(note_pdf)
+            st.write(note_pdf)
+
+        if not is_translator and _blocks_have_arabic_drive(paras):
+            align_diag = diagnose_alignment(paras)
+            if align_diag.get("warning_ar"):
+                note_align = f"🧭 **المحاذاة الذكية:** {align_diag['warning_ar']}"
+                extra_notes.append(note_align)
+                st.write(note_align)
+
         prog.progress(0.15, text=f"🤖 بدء المعالجة بالذكاء الاصطناعي ({len(paras)} عنصر)...")
 
         if is_translator:
@@ -778,16 +835,23 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
             st.write(f"🤖 تشغيل محرك التدقيق الذكي ومقارنة القاموس لـ {len(paras)} عنصر...")
 
         def _on_batch(cur, tot, m):
-            if m:
+            if m and not any(ch in str(m) for ch in (" ", "...")):
                 used_models.add(m)
             ratio = 0.15 + 0.78 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             step_lbl = "المرحلة" if is_translator else "دفعة التدقيق"
-            prog.progress(min(ratio, 0.93), text=f"⚡ {step_lbl} {cur}/{tot} ({elapsed_now})")
-            live_info.info(
-                f"⚡ **المقالة:** {doc_name}  |  **{step_lbl}:** {cur}/{tot}  |  "
-                f"**النموذج:** `{m or 'جارٍ...'}`  |  **الزمن المنقضي:** {elapsed_now}"
-            )
+            if cur == 0:
+                prog.progress(min(ratio, 0.93), text=f"⚡ {m or 'تحليل السياق...'} ({elapsed_now})")
+                live_info.info(
+                    f"⚡ **المقالة:** {doc_name}  |  **الحالة:** {m or 'تحليل السياق...'}  |  "
+                    f"**الزمن المنقضي:** {elapsed_now}"
+                )
+            else:
+                prog.progress(min(ratio, 0.93), text=f"⚡ {step_lbl} {cur}/{tot} ({elapsed_now})")
+                live_info.info(
+                    f"⚡ **المقالة:** {doc_name}  |  **{step_lbl}:** {cur}/{tot}  |  "
+                    f"**النموذج:** `{m or 'جارٍ...'}`  |  **الزمن المنقضي:** {elapsed_now}"
+                )
 
         if is_translator:
             processed_results, m_used = run_translator_ai_pipeline(
@@ -856,6 +920,7 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
 
     details = [
         f"📄 **المقالة:** {doc_name}",
+        *extra_notes,
         f"📊 **العناصر الجاهزة:** {d_cnt} من {t_cnt}",
         f"🤖 **النماذج المستخدمة:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
@@ -1088,7 +1153,6 @@ def _execute_workspace_push(payload: dict) -> dict:
     live_info = st.empty()
 
     with st.status(f"🚀 جاري تسليم المهمة: {doc_name}", expanded=True) as status_box:
-        # Step 1: Push to Drive with native RTL formatting & tables
         live_info.info("📤 **الخطوة 1 من 4:** رفع النص العربي المعتمد بالتنسيق الأصلي (RTL) إلى مستند Google Drive...")
         st.write("1️⃣ رفع النص والتنسيقات إلى Google Drive...")
         success, push_info = push_to_drive_clean(
@@ -1120,7 +1184,6 @@ def _execute_workspace_push(payload: dict) -> dict:
 
         prog.progress(0.30, text="2/4 🔍 التحقق من وجود النص العربي داخل الملف...")
 
-        # Step 2: Verify Arabic in Drive (paragraphs + table cells)
         live_info.info("🔍 **الخطوة 2 من 4:** التحقق التلقائي من حفظ النص العربي داخل المستند...")
         st.write("2️⃣ التحقق من النص العربي داخل مستند Drive...")
         if not verify_drive_has_arabic(file_id):
@@ -1136,7 +1199,6 @@ def _execute_workspace_push(payload: dict) -> dict:
         st.write("✅ تم التحقق من سلامة النص العربي داخل Google Drive.")
         prog.progress(0.60, text="3/4 📧 إرسال الإيميل للمرحلة التالية...")
 
-        # Step 3: Notify next phase
         live_info.info("📧 **الخطوة 3 من 4:** قراءة بيانات المهمة وإشعار مسؤول المرحلة التالية...")
         st.write("3️⃣ إرسال الإيميل للمرحلة التالية...")
         fetch_assignments.clear()
@@ -1194,7 +1256,6 @@ def _execute_workspace_push(payload: dict) -> dict:
         st.write(f"✅ {notified_label}")
         prog.progress(0.85, text="4/4 🔓 تحديث الحالة وفك القفل...")
 
-        # Step 4: Update status and release lock ONLY after verified push
         live_info.info("🔓 **الخطوة 4 من 4:** تحديث حالة المقالة في الجدول وفك قفل الجلسة...")
         st.write("4️⃣ تحديث الحالة وفك القفل...")
         update_assignment_status(file_id, new_status)
@@ -1239,7 +1300,6 @@ def _execute_recorder_upload(payload: dict) -> dict:
 
     try:
         with st.status(f"🎙️ جاري رفع التسجيل الصوتي: {doc_name}", expanded=True) as status_box:
-            # Step 1: Convert & Upload to Drive
             live_info.info("🎙️ **الخطوة 1 من 3:** تحويل التسجيل إلى صيغة MP3 ورفعه إلى Google Drive...")
             st.write("1️⃣ تحويل الصوت إلى MP3 ورفعه إلى Google Drive...")
             mem_file = _MemoryAudioFile(audio_name, audio_bytes)
@@ -1260,7 +1320,6 @@ def _execute_recorder_upload(payload: dict) -> dict:
             st.write("✅ تم تحويل ورفع الملف الصوتي إلى Google Drive.")
             prog.progress(0.60, text="2/3 🔗 تحديث رابط الصوت وحالة المهمة...")
 
-            # Step 2: Update audio link & status
             live_info.info("🔗 **الخطوة 2 من 3:** حفظ رابط الملف الصوتي وتحديث حالة المقالة...")
             st.write("2️⃣ تحديث رابط الصوت والحالة في Google Sheets...")
             update_assignment_audio_link(file_id, file_link)
@@ -1268,7 +1327,6 @@ def _execute_recorder_upload(payload: dict) -> dict:
             st.write("✅ تم تحديث رابط الصوت وحالة المهمة.")
             prog.progress(0.85, text="3/3 📧 إرسال إيميل إشعار للإدارة...")
 
-            # Step 3: Notify Admin
             live_info.info("📧 **الخطوة 3 من 3:** إرسال إشعار للإدارة بجاهزية التسجيل الصوتي...")
             st.write("3️⃣ إرسال إيميل للإدارة...")
             mail_ok, mail_err = send_system_email(
@@ -1286,7 +1344,6 @@ def _execute_recorder_upload(payload: dict) -> dict:
             live_info.empty()
             status_box.update(label="✅ تم رفع التسجيل الصوتي وإكمال المهمة بنجاح!", state="complete", expanded=False)
     finally:
-        # Release audio bytes from session_state immediately
         payload["audio_bytes"] = b""
         gc.collect()
 
