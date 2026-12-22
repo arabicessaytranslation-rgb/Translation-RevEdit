@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import queue
 import re
 import threading
@@ -29,6 +30,8 @@ MAX_REVIEW_PARAS = 5
 REQUEST_TIMEOUT_MS = 60000  # 60 seconds per API call (google-genai uses milliseconds)
 MAX_BATCH_RETRIES = 2
 MAX_SINGLE_RETRIES = 2
+MAX_SINGLE_REVIEW_MODELS = 2
+MAX_SINGLE_REVIEW_SECONDS = 45.0
 BASE_BACKOFF_SECONDS = 1.5
 MAX_BACKOFF_SECONDS = 10.0
 
@@ -123,6 +126,7 @@ _IRREGULAR_VERB_FORMS = {
 
 _ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
+_END_TERMINAL_RE = re.compile(r'(?:(?<!\.)\.|[!؟\?])[»”"\'\)\]]*$')
 
 _KEY_CURSOR_LOCK = threading.Lock()
 _KEY_CURSOR = 0
@@ -560,7 +564,7 @@ def get_admin_best_models(force_refresh: bool = False):
 
 
 # ==========================================
-# 5. BLOCK/TABLE HELPERS, MICRO-GLOSSARY & ALIGNMENT
+# 5. BLOCK/TABLE HELPERS, MICRO-GLOSSARY & DP ALIGNMENT
 # ==========================================
 def _clean_cell_text(val) -> str:
     return re.sub(r"\s*\r?\n+\s*", " ", str(val or "")).strip()
@@ -803,6 +807,24 @@ def _pass2_over_condensed(english_text: str, pass1_ar: str, pass2_ar: str) -> bo
     return p2_words < int(p1_words * 0.72)
 
 
+def _is_review_suggestion_bad(eng_text: str, orig_ar: str, suggested: str) -> bool:
+    """
+    Safe quality guard for Reviewer suggestions that breaks the retry/hang trap:
+    Never rejects a suggestion for being short when orig_ar itself was already short
+    relative to eng_text (e.g., concise phrasing or partial line breaks).
+    """
+    if not suggested or not suggested.strip():
+        return True
+    if _has_english_leakage(eng_text, suggested) and not _has_english_leakage(eng_text, orig_ar):
+        return True
+    if _pass2_over_condensed(eng_text, orig_ar, suggested):
+        return True
+    # Only flag truncation if the original Arabic wasn't already shorter than the threshold
+    if _looks_truncated(eng_text, suggested) and not _looks_truncated(eng_text, orig_ar):
+        return True
+    return False
+
+
 def _inspect_translation_issues(english_text: str, arabic_text: str, glossary_pairs) -> list[str]:
     """Returns a list of concrete quality defects found in a translated segment."""
     eng = (english_text or "").strip()
@@ -866,7 +888,6 @@ def is_segment_complete(seg) -> bool:
         ar_rows = seg.get("user_table_rows") or []
         if src_rows:
             return _table_rows_all_complete(src_rows, ar_rows)
-        # Fallback if legacy/malformed table lacks table_rows
         ar = str(seg.get("user_arabic", "")).strip()
         return bool(ar and re.search(r"[\u0600-\u06FF]", ar))
 
@@ -924,6 +945,134 @@ def _split_blocks_by_tables(blocks):
     return chunks, tables
 
 
+def _merge_block_group(blocks: list):
+    """Combines a monotonic slice of narrative blocks into one cleanly joined block."""
+    if not blocks:
+        return None
+    if len(blocks) == 1:
+        return blocks[0]
+    texts = [str(b.get("text", "")).strip() for b in blocks if str(b.get("text", "")).strip()]
+    primary_type = _normalize_block_type(blocks[0])
+    return {
+        "text": " ".join(texts).strip(),
+        "start": blocks[0].get("start"),
+        "end": blocks[-1].get("end"),
+        "block_type": primary_type,
+    }
+
+
+def _align_chunk_proportionally(a_chunk: list, e_chunk: list) -> list[tuple]:
+    """
+    Monotonic Dynamic Programming (DP) proportional alignment for mismatched paragraph counts
+    (e.g., broken PDF line breaks causing 31 Arabic lines vs 34 English lines).
+    Guarantees zero cascading drift and aligns matching content by normalized character weight
+    and global document position.
+    """
+    na, ne = len(a_chunk), len(e_chunk)
+    if na == 0:
+        return [(None, e) for e in e_chunk]
+    if ne == 0:
+        return [(a, None) for a in a_chunk]
+    if na == ne:
+        return list(zip(a_chunk, e_chunk))
+
+    a_lens = [max(len(str(b.get("text", "")).strip()), 1) for b in a_chunk]
+    e_lens = [max(len(str(b.get("text", "")).strip()), 1) for b in e_chunk]
+    a_term = [bool(_END_TERMINAL_RE.search(str(b.get("text", "")).strip())) for b in a_chunk]
+    e_term = [bool(_END_TERMINAL_RE.search(str(b.get("text", "")).strip())) for b in e_chunk]
+
+    cum_a = [0]
+    for w in a_lens:
+        cum_a.append(cum_a[-1] + w)
+    cum_e = [0]
+    for w in e_lens:
+        cum_e.append(cum_e[-1] + w)
+
+    tot_a = float(max(cum_a[-1], 1))
+    tot_e = float(max(cum_e[-1], 1))
+
+    # Fast greedy fallback for extraordinarily large chunks (> 160x160)
+    if na * ne > 25000:
+        pairs = []
+        i = j = 0
+        while i < na and j < ne:
+            a_grp = [a_chunk[i]]
+            e_grp = [e_chunk[j]]
+            i += 1
+            j += 1
+            while i < na and j < ne:
+                pos_a = cum_a[i] / tot_a
+                pos_e = cum_e[j] / tot_e
+                if pos_a + 0.015 < pos_e and (na - i) > (ne - j):
+                    a_grp.append(a_chunk[i])
+                    i += 1
+                elif pos_e + 0.015 < pos_a and (ne - j) > (na - i):
+                    e_grp.append(e_chunk[j])
+                    j += 1
+                else:
+                    break
+            if i == na and j < ne:
+                e_grp.extend(e_chunk[j:])
+                j = ne
+            elif j == ne and i < na:
+                a_grp.extend(a_chunk[i:])
+                i = na
+            pairs.append((_merge_block_group(a_grp), _merge_block_group(e_grp)))
+        return pairs
+
+    # Dynamic Programming monotonic alignment supporting 1:1, k:1, and 1:k merges
+    ratio = max(na / float(ne), ne / float(na))
+    max_step = max(4, min(12, int(math.ceil(ratio)) + 2))
+    moves = [(1, 1)]
+    for k in range(2, max_step + 1):
+        moves.append((k, 1))
+        moves.append((1, k))
+
+    inf = float("inf")
+    dp = [[inf] * (ne + 1) for _ in range(na + 1)]
+    back = [[None] * (ne + 1) for _ in range(na + 1)]
+    dp[0][0] = 0.0
+
+    for i in range(na + 1):
+        for j in range(ne + 1):
+            cur_cost = dp[i][j]
+            if cur_cost == inf:
+                continue
+            for da, de in moves:
+                ni, nj = i + da, j + de
+                if ni > na or nj > ne:
+                    continue
+                wa = (cum_a[ni] - cum_a[i]) / tot_a
+                we = (cum_e[nj] - cum_e[j]) / tot_e
+                pos_diff = abs((cum_a[ni] / tot_a) - (cum_e[nj] / tot_e))
+                len_diff = abs(wa - we) / max(wa, we, 1e-6)
+                merge_pen = 0.08 * (da + de - 2)
+                punct_pen = 0.12 if (a_term[ni - 1] != e_term[nj - 1]) else 0.0
+
+                step_cost = (pos_diff * 2.5) + (len_diff * 0.85) + merge_pen + punct_pen
+                cand = cur_cost + step_cost
+                if cand < dp[ni][nj]:
+                    dp[ni][nj] = cand
+                    back[ni][nj] = (i, j)
+
+    if dp[na][ne] == inf:
+        # Safety fallback if extreme count disparity exceeded max_step
+        return [(_merge_block_group(a_chunk), _merge_block_group(e_chunk))]
+
+    spans = []
+    ci, cj = na, ne
+    while ci > 0 or cj > 0:
+        pi, pj = back[ci][cj]
+        spans.append((pi, ci, pj, cj))
+        ci, cj = pi, pj
+    spans.reverse()
+
+    return [
+        (_merge_block_group(a_chunk[pi:ci]), _merge_block_group(e_chunk[pj:cj]))
+        for pi, ci, pj, cj in spans
+    ]
+
+
 def _make_aligned_entry(seg_id: int, en_p, ar_p):
     btype = _normalize_block_type(en_p) if en_p else _normalize_block_type(ar_p)
     entry = {
@@ -952,13 +1101,9 @@ def _make_aligned_entry(seg_id: int, en_p, ar_p):
     return entry
 
 
-def smart_align(paras):
-    """
-    Aligns Arabic blocks above DOC_SEPARATOR with English blocks below DOC_SEPARATOR
-    by block type so tables always snap to tables without shifting trailing paragraphs.
-    """
+def _partition_arabic_english_blocks(paras):
     sep_idx = next(
-        (idx for idx, p in enumerate(paras) if DOC_SEPARATOR in str(p.get("text", ""))),
+        (idx for idx, p in enumerate(paras or []) if DOC_SEPARATOR in str(p.get("text", ""))),
         None,
     )
     arabic_blocks, english_blocks = [], []
@@ -973,7 +1118,7 @@ def smart_align(paras):
             if str(p.get("text", "")).strip() or p.get("table_rows")
         ]
     else:
-        for p in paras:
+        for p in paras or []:
             text = str(p.get("text", "")).strip()
             has_rows = bool(p.get("table_rows"))
             if (not text and not has_rows) or text.startswith("--- Original"):
@@ -982,7 +1127,52 @@ def smart_align(paras):
                 arabic_blocks.append(p)
             else:
                 english_blocks.append(p)
+    return arabic_blocks, english_blocks
 
+
+def diagnose_alignment(paras) -> dict:
+    """Inspects Arabic vs English block balance before review to report misalignment early."""
+    ar_blocks, en_blocks = _partition_arabic_english_blocks(paras)
+    ar_chunks, ar_tables = _split_blocks_by_tables(ar_blocks)
+    en_chunks, en_tables = _split_blocks_by_tables(en_blocks)
+
+    ar_cnt = len(ar_blocks)
+    en_cnt = len(en_blocks)
+    mismatch_diff = abs(ar_cnt - en_cnt)
+    has_both = ar_cnt > 0 and en_cnt > 0
+    needs_dp = has_both and (
+        len(ar_tables) != len(en_tables)
+        or any(len(ac) != len(ec) for ac, ec in zip(ar_chunks, en_chunks))
+    )
+
+    warning_ar = ""
+    if needs_dp:
+        warning_ar = (
+            f"تم رصد اختلاف في عدد الأسطر/الفقرات بين العربي ({ar_cnt}) والإنجليزي ({en_cnt}) "
+            "— تم تفعيل المحاذاة النسبية الذكية تلقائياً لمنع الانزياح وتسريع التدقيق."
+        )
+
+    return {
+        "is_aligned": not needs_dp,
+        "ar_count": ar_cnt,
+        "en_count": en_cnt,
+        "ar_tables": len(ar_tables),
+        "en_tables": len(en_tables),
+        "mismatch_diff": mismatch_diff,
+        "used_proportional_dp": needs_dp,
+        "warning_ar": warning_ar,
+    }
+
+
+def smart_align(paras):
+    """
+    Aligns Arabic blocks above DOC_SEPARATOR with English blocks below DOC_SEPARATOR:
+    - Tables always anchor to tables.
+    - Equal-length narrative chunks align 1-to-1 verbatim.
+    - Mismatched narrative chunks (e.g., PDF line breaks) automatically use monotonic DP
+      proportional alignment so paragraphs never drift out of sync.
+    """
+    arabic_blocks, english_blocks = _partition_arabic_english_blocks(paras)
     ar_chunks, ar_tables = _split_blocks_by_tables(arabic_blocks)
     en_chunks, en_tables = _split_blocks_by_tables(english_blocks)
 
@@ -990,25 +1180,37 @@ def smart_align(paras):
     seg_id = 1
 
     if len(ar_tables) == len(en_tables):
-        # Clean table-anchored alignment: every table aligns with its twin, chunks between align independently
         for idx in range(len(en_chunks)):
             a_chunk = ar_chunks[idx]
             e_chunk = en_chunks[idx]
-            for j in range(max(len(a_chunk), len(e_chunk))):
-                ar_p = a_chunk[j] if j < len(a_chunk) else None
-                en_p = e_chunk[j] if j < len(e_chunk) else None
-                segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
-                seg_id += 1
+            if len(a_chunk) == len(e_chunk):
+                for ar_p, en_p in zip(a_chunk, e_chunk):
+                    segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
+                    seg_id += 1
+            elif a_chunk and e_chunk:
+                for ar_p, en_p in _align_chunk_proportionally(a_chunk, e_chunk):
+                    segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
+                    seg_id += 1
+            else:
+                for j in range(max(len(a_chunk), len(e_chunk))):
+                    ar_p = a_chunk[j] if j < len(a_chunk) else None
+                    en_p = e_chunk[j] if j < len(e_chunk) else None
+                    segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
+                    seg_id += 1
+
             if idx < len(en_tables):
                 segments.append(_make_aligned_entry(seg_id, en_tables[idx], ar_tables[idx]))
                 seg_id += 1
         return segments
 
     # Mismatched table counts (e.g., Arabic pushed as bullets while English has a native table)
-    # Match narrative non-table blocks cleanly and pair any tables by order without shifting narrative blocks
     flat_ar_non_tables = [b for ch in ar_chunks for b in ch]
-    ar_non_tbl_cursor = 0
+    flat_en_non_tables = [b for ch in en_chunks for b in ch]
+    paired_non_tables = _align_chunk_proportionally(flat_ar_non_tables, flat_en_non_tables)
+
+    nt_cursor = 0
     ar_tbl_cursor = 0
+    en_non_tbl_idx = 0
 
     for en_b in english_blocks:
         if _normalize_block_type(en_b) == "table":
@@ -1018,17 +1220,19 @@ def smart_align(paras):
             segments.append(_make_aligned_entry(seg_id, en_b, ar_t))
             seg_id += 1
         else:
-            ar_p = flat_ar_non_tables[ar_non_tbl_cursor] if ar_non_tbl_cursor < len(flat_ar_non_tables) else None
-            if ar_p is not None:
-                ar_non_tbl_cursor += 1
-            segments.append(_make_aligned_entry(seg_id, en_b, ar_p))
-            seg_id += 1
+            if nt_cursor < len(paired_non_tables):
+                ar_p, en_p = paired_non_tables[nt_cursor]
+                segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
+                seg_id += 1
+                nt_cursor += 1
+            en_non_tbl_idx += 1
 
-    # Preserve any remaining extra Arabic blocks/tables
-    while ar_non_tbl_cursor < len(flat_ar_non_tables):
-        segments.append(_make_aligned_entry(seg_id, None, flat_ar_non_tables[ar_non_tbl_cursor]))
-        ar_non_tbl_cursor += 1
+    while nt_cursor < len(paired_non_tables):
+        ar_p, en_p = paired_non_tables[nt_cursor]
+        segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
         seg_id += 1
+        nt_cursor += 1
+
     while ar_tbl_cursor < len(ar_tables):
         segments.append(_make_aligned_entry(seg_id, None, ar_tables[ar_tbl_cursor]))
         ar_tbl_cursor += 1
@@ -1157,7 +1361,6 @@ def _call_gemini(
     active_key = api_key
     last_exc = None
 
-    # First attempt: requested model (unless already quarantined by another thread)
     if clean_model and not _is_model_quarantined(clean_model):
         tried.add(clean_model)
         try:
@@ -1182,7 +1385,6 @@ def _call_gemini(
     else:
         tried.add(clean_model)
 
-    # Seamless auto-recovery: force-refresh live model cache once & retry on healthy models
     refreshed_models = _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
     for cand in refreshed_models:
         cand_clean = _normalize_model_name(cand)
@@ -1271,7 +1473,7 @@ def extract_article_brief(english_paragraphs, models=None, api_key=None, error_s
 </excerpt>"""
 
     active_key = chosen_key
-    for model_name in models[:3]:
+    for model_name in models[:2]:
         if _is_model_quarantined(model_name):
             continue
         try:
@@ -1346,7 +1548,7 @@ Audit and polish this Arabic translation against its English source:
     sys_inst = system_instruction_override or AUTO_POLISH_SYSTEM_INSTRUCTION
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_SINGLE_RETRIES):
@@ -1389,7 +1591,9 @@ def _safe_select_polished(english_text: str, pass1_ar: str, pass2_ar: str, gloss
         return p1
     if not p1:
         return p2
-    if _looks_truncated(english_text, p2) or _pass2_over_condensed(english_text, p1, p2):
+    if _pass2_over_condensed(english_text, p1, p2):
+        return p1
+    if _looks_truncated(english_text, p2) and not _looks_truncated(english_text, p1):
         return p1
     if _has_english_leakage(english_text, p2) and not _has_english_leakage(english_text, p1):
         return p1
@@ -1452,7 +1656,7 @@ Translate the following English block completely into natural Arabic:
     audit_notes = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_SINGLE_RETRIES):
@@ -1506,7 +1710,6 @@ Translate the following English block completely into natural Arabic:
         if pol.get("model_used"):
             used_model = pol["model_used"]
 
-    # Targeted single-pass repair if defects remain (only when not already inside a repair call)
     if not repair_issues:
         issues = _inspect_translation_issues(english, ar_out, glossary_pairs)
         if issues:
@@ -1600,7 +1803,7 @@ Audit and polish every segment below. Return one item per segment ID.
     used_model = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_BATCH_RETRIES):
@@ -1652,7 +1855,6 @@ Audit and polish every segment below. Return one item per segment ID.
         final_ar = _safe_select_polished(eng_text, pass1_ar, pass2_ar, glossary_pairs)
         seg_model = used_model or s.get("model_used", "")
 
-        # Stage 3: Targeted quality repair if any defect still persists
         issues = _inspect_translation_issues(eng_text, final_ar, glossary_pairs)
         if issues:
             repaired = translate_with_ai(
@@ -1740,7 +1942,7 @@ Translate every segment inside <segments> completely into natural Arabic. Return
     used_model = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_BATCH_RETRIES):
@@ -1790,7 +1992,6 @@ Translate every segment inside <segments> completely into natural Arabic. Return
         ar_val = by_id.get(seg_id, "")
         seg_model = used_model
 
-        # Missing segment or severe truncation recovery immediately after Pass 1
         if not ar_val or _looks_truncated(eng_text, ar_val):
             res = translate_with_ai(
                 eng_text,
@@ -1809,7 +2010,6 @@ Translate every segment inside <segments> completely into natural Arabic. Return
                 if res.get("model_used"):
                     seg_model = res["model_used"]
 
-        # When Pass 2 will NOT run, apply targeted quality repair right here
         if not auto_polish and ar_val:
             issues = _inspect_translation_issues(eng_text, ar_val, glossary_pairs)
             if issues:
@@ -1950,7 +2150,7 @@ Translate row #{row_idx} below into Arabic. You MUST return EXACTLY {expected_co
     used_model = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_SINGLE_RETRIES):
@@ -1986,7 +2186,6 @@ Translate row #{row_idx} below into Arabic. You MUST return EXACTLY {expected_co
     if ar_row is None:
         ar_row = [""] * expected_cols
 
-    # Cell-by-cell fallback for any missing or untranslated cell in this row
     for c_idx, en_cell in enumerate(row_cells):
         en_s = _clean_cell_text(en_cell)
         if not en_s:
@@ -2059,7 +2258,7 @@ Return EXACTLY {len(src_rows)} rows with the exact same column count per row.
 </pass1_arabic_table>"""
 
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_SINGLE_RETRIES):
@@ -2173,7 +2372,7 @@ MANDATORY STRUCTURE: Return EXACTLY {len(src_rows)} rows with row_id 0..{len(src
     used_model = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_BATCH_RETRIES):
@@ -2206,7 +2405,6 @@ MANDATORY STRUCTURE: Return EXACTLY {len(src_rows)} rows with row_id 0..{len(src
         if ar_rows is not None:
             break
 
-    # Fallback: Row-by-row (and cell-by-cell inside row helper) if full-table failed or any cell incomplete
     if ar_rows is None or not _table_rows_all_complete(src_rows, ar_rows):
         if ar_rows is None:
             ar_rows = [["" for _ in r] for r in src_rows]
@@ -2298,7 +2496,6 @@ def review_table_with_ai(
     is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
 
-    # Fill any completely empty Arabic cells first so Reviewer has full drafts to review
     if not _table_rows_all_complete(clean_src, clean_orig):
         tr_fill = translate_table_with_ai(
             clean_src,
@@ -2341,7 +2538,7 @@ MANDATORY: Return EXACTLY {len(clean_src)} rows matching the exact source row_id
 </original_arabic_table>"""
 
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_SINGLE_RETRIES):
@@ -2394,7 +2591,6 @@ MANDATORY: Return EXACTLY {len(clean_src)} rows matching the exact source row_id
                 else:
                     break
 
-    # Safe fallback: polish cell-by-cell/row-by-row if full table review failed shape validation
     pol_rows, pol_notes, pol_model = _polish_table_with_ai(
         src_rows=clean_src,
         pass1_rows=clean_orig,
@@ -2443,6 +2639,10 @@ def review_with_ai(
     article_brief: str = "",
     prev_context: str = "",
 ):
+    """
+    Single-segment Reviewer fallback with circuit-breaker time budget (MAX_SINGLE_REVIEW_SECONDS)
+    and safe length-guard so mismatched or short lines NEVER trap the app in endless retries.
+    """
     models = models or get_filtered_live_models()
     is_admin_pool = _is_admin_model_list(models)
     active_key = api_key or _get_next_api_key_threadsafe()
@@ -2467,11 +2667,23 @@ Review this translation pair:
 {arabic}
 </original_arabic>"""
 
-    candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    t_start = time.time()
+    candidate_models = (
+        _filter_healthy_models(models)
+        or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
+    )[:MAX_SINGLE_REVIEW_MODELS]
+
+    got_api_response = False
+    last_model_used = ""
+
     for model_name in candidate_models:
         if _is_model_quarantined(model_name):
             continue
+        if (time.time() - t_start) >= MAX_SINGLE_REVIEW_SECONDS:
+            break
         for attempt in range(MAX_SINGLE_RETRIES):
+            if (time.time() - t_start) >= MAX_SINGLE_REVIEW_SECONDS:
+                break
             try:
                 used_out = []
                 parsed = _call_gemini(
@@ -2485,27 +2697,40 @@ Review this translation pair:
                     used_model_out=used_out,
                     error_sink=error_sink,
                 )
+                got_api_response = True
+                last_model_used = used_out[-1] if used_out else model_name
                 sug_out = _clean_output_text(parsed.get("suggested_arabic", ""))
                 status = _normalize_review_status(parsed.get("status", "minor_edits"))
                 if sug_out:
                     if status == "perfect" and arabic.strip():
                         sug_out = arabic.strip()
-                    elif _looks_truncated(english, sug_out) or _pass2_over_condensed(english, arabic, sug_out):
-                        continue
+                    elif _is_review_suggestion_bad(english, arabic, sug_out):
+                        # Break cleanly to next model or safe fallback—never burn endless retries
+                        break
                     return {
                         "status": status,
                         "suggested_arabic": sug_out,
                         "reasoning": str(parsed.get("reasoning", "")).strip(),
-                        "model_used": used_out[-1] if used_out else model_name,
+                        "model_used": last_model_used,
                     }
             except Exception as e:
                 _record_error(f"[{model_name}] {e}", error_sink)
                 if _is_quota_error(str(e)):
                     active_key = _pick_alternate_api_key(active_key)
-                if _is_retryable(str(e)):
+                if _is_retryable(str(e)) and (time.time() - t_start) < (MAX_SINGLE_REVIEW_SECONDS - 5):
                     _backoff_sleep(attempt)
                 else:
                     break
+
+    # If the API responded but length-guard rejected the draft, preserve original Arabic safely
+    if got_api_response and arabic.strip():
+        return {
+            "status": "minor_edits",
+            "suggested_arabic": arabic.strip(),
+            "reasoning": "⚠️ تم الإبقاء على النص العربي الأصلي لحماية اكتمال المعنى (يُرجى مراجعة تطابق هذه الفقرة يدوياً).",
+            "model_used": last_model_used,
+        }
+
     return {"status": "major_rewrite", "suggested_arabic": arabic, "reasoning": "⚠ Error", "model_used": ""}
 
 
@@ -2559,7 +2784,7 @@ Review every segment pair inside <segments>. Return one item per segment ID.
     used_model = ""
     candidate_models = _filter_healthy_models(models) or _discover_models_live(is_admin=is_admin_pool, force_refresh=True)
 
-    for model_name in candidate_models:
+    for model_name in candidate_models[:3]:
         if _is_model_quarantined(model_name):
             continue
         for attempt in range(MAX_BATCH_RETRIES):
@@ -2613,13 +2838,7 @@ Review every segment pair inside <segments>. Return one item per segment ID.
             if status == "perfect" and orig_ar.strip():
                 suggested = orig_ar.strip()
 
-            bad_suggestion = (
-                not suggested
-                or _looks_truncated(eng_text, suggested)
-                or _pass2_over_condensed(eng_text, orig_ar, suggested)
-                or (_has_english_leakage(eng_text, suggested) and not _has_english_leakage(eng_text, orig_ar))
-            )
-            if not bad_suggestion:
+            if not _is_review_suggestion_bad(eng_text, orig_ar, suggested):
                 results.append({
                     "id": seg_id,
                     "status": status,
@@ -2709,7 +2928,6 @@ def run_translator_ai_pipeline(
         _record_error("No Gemini API keys configured.", error_sink)
         return [], ""
 
-    # Stage 0: Extract article-level continuity brief and merge any manual Admin overrides
     auto_brief = extract_article_brief(
         [b["text"] for b in indexed_blocks],
         models=models,
@@ -2897,7 +3115,6 @@ def run_translator_ai_pipeline(
 
         return _finalize_ordered(final_chunks, table_segments_map), model_used
 
-    # Parallel multi-key execution
     key_pool = queue.Queue()
     for k in keys:
         key_pool.put(k)
@@ -2988,7 +3205,11 @@ def run_reviewer_ai_pipeline(
     on_batch_done=None,
     error_sink=None,
 ):
-    """Returns list of block-aware reviewer segments ready for side-by-side Diff workspace."""
+    """
+    Returns list of block-aware reviewer segments ready for side-by-side Diff workspace.
+    Eliminates silent sequential translation hangs and uses proportional DP alignment
+    whenever Arabic/English paragraph counts differ.
+    """
     models = models or get_filtered_live_models()
     keys = api_keys if api_keys is not None else get_api_key_list()
     if not keys:
@@ -3002,12 +3223,12 @@ def run_reviewer_ai_pipeline(
         reusable = bool(existing_trans_segments and summarize_segments(existing_trans_segments)[0] == "ready")
         source_segs = existing_trans_segments
         if not reusable:
-            # Safeguard: auto_polish=False here prevents a redundant 3-pass run since Review serves as Pass 2
             source_segs, _ = run_translator_ai_pipeline(
                 paras,
                 glossary_pairs,
                 models=models,
                 api_keys=keys,
+                on_batch_done=on_batch_done,
                 error_sink=error_sink,
                 auto_polish=False,
             )
@@ -3032,6 +3253,36 @@ def run_reviewer_ai_pipeline(
             draft_segments.append(item)
     else:
         aligned = smart_align(paras)
+
+        # Batch-translate any genuinely missing text segments concurrently (no silent single-key loop)
+        missing_text_items = [
+            s for s in aligned
+            if _normalize_block_type(s) != "table"
+            and s.get("arabic") == "[MISSING ARABIC TRANSLATION]"
+            and s.get("english") not in ("", "[MISSING ENGLISH SOURCE]")
+        ]
+        if missing_text_items:
+            miss_batches = build_word_budget_batches(
+                missing_text_items, lambda x: x.get("english", ""), TARGET_TRANS_WORDS, MAX_TRANS_PARAS
+            )
+            filled_by_id = {}
+            for mb_idx, mb in enumerate(miss_batches):
+                tr_key = keys[mb_idx % len(keys)]
+                tr_out = translate_batch_with_fallback(
+                    mb,
+                    glossary_pairs,
+                    models=models,
+                    api_key=tr_key,
+                    error_sink=error_sink,
+                    auto_polish=False,
+                )
+                for r in tr_out:
+                    filled_by_id[int(r.get("id", -1))] = r.get("arabic_translation", "")
+                if on_batch_done:
+                    on_batch_done(mb_idx + 1, len(miss_batches) + 1, "تجهيز الفقرات الناقصة")
+            for s in missing_text_items:
+                s["arabic"] = filled_by_id.get(int(s["id"]), "")
+
         for s in aligned:
             btype = _normalize_block_type(s)
             if btype == "table":
@@ -3042,7 +3293,7 @@ def run_reviewer_ai_pipeline(
                         src_rows,
                         glossary_pairs,
                         models=models,
-                        api_key=keys[0],
+                        api_key=_get_next_api_key_threadsafe(keys),
                         error_sink=error_sink,
                         auto_polish=False,
                     )
@@ -3072,17 +3323,6 @@ def run_reviewer_ai_pipeline(
                         "glossary_notes": "",
                     })
             else:
-                if s.get("arabic") == "[MISSING ARABIC TRANSLATION]" and s.get("english") != "[MISSING ENGLISH SOURCE]":
-                    tr_res = translate_with_ai(
-                        s.get("english", ""),
-                        glossary_pairs,
-                        models=models,
-                        api_key=keys[0],
-                        error_sink=error_sink,
-                        auto_polish=False,
-                        block_type=btype,
-                    )
-                    s["arabic"] = tr_res.get("arabic_translation", "")
                 if s.get("arabic") and s.get("arabic") != "[MISSING ARABIC TRANSLATION]":
                     draft_segments.append({
                         "id": s["id"],
@@ -3099,14 +3339,16 @@ def run_reviewer_ai_pipeline(
     table_drafts = [d for d in draft_segments if _normalize_block_type(d) == "table"]
     rev_batches = build_word_budget_batches(text_drafts, lambda x: x.get("english", ""), TARGET_REVIEW_WORDS, MAX_REVIEW_PARAS)
 
+    total_jobs = max(len(rev_batches) + len(table_drafts), 1)
+    if on_batch_done:
+        on_batch_done(0, total_jobs, "تحليل سياق المقالة...")
+
     article_brief = extract_article_brief(
         [d.get("english", "") for d in draft_segments],
         models=models,
         api_key=keys[0],
         error_sink=error_sink,
     )
-
-    total_jobs = max(len(rev_batches) + len(table_drafts), 1)
 
     def _run_rev_batch(b_idx, r_batch, key_to_use, local_errs=None):
         prev_ar_tail = ""
@@ -3320,7 +3562,6 @@ def retry_incomplete_segments(
                         for en_c, ar_c in zip(s_r, a_r)
                         if _clean_cell_text(en_c)
                     ):
-                        # Retry ONLY incomplete table rows/cells cleanly
                         header_en = src_rows[0]
                         for r_i, s_row in enumerate(src_rows):
                             header_ar = existing_ar[0] if r_i > 0 else []
@@ -3507,7 +3748,6 @@ def translate_admin_adhoc_text(
     errs = []
     t0 = time.time()
 
-    # Single-paragraph fast & ultra-accurate path
     if len(paras) == 1:
         eng = paras[0]
         res = translate_with_ai(
@@ -3544,7 +3784,6 @@ def translate_admin_adhoc_text(
             "manual_brief": manual_brief,
         }
 
-    # Multi-paragraph full-article path (preserves paragraph alignment + cross-batch continuity)
     para_objs = [{"text": p, "block_type": "paragraph"} for p in paras]
     segments, model_used = run_translator_ai_pipeline(
         para_objs,
