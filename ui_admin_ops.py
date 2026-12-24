@@ -1,4 +1,5 @@
 from datetime import datetime
+import html as html_lib
 
 import pandas as pd
 import requests
@@ -9,6 +10,17 @@ from ai_engine import (
     get_api_key_list,
     get_filtered_live_models,
     test_ai_engine_sample,
+    test_provider_sample_for_lab,
+)
+from ai_providers import (
+    VALID_ROUTING_STRATEGIES,
+    get_configured_providers,
+    get_provider_telemetry_snapshot,
+    get_routing_strategy,
+    refresh_provider_registry_from_secrets,
+    reset_provider_cooldowns,
+    set_provider_enabled,
+    set_routing_strategy,
 )
 from services import (
     GLOSSARY_RANGE,
@@ -430,37 +442,193 @@ def render_system_tools_tab(sheets_service):
 
 
 # ==========================================
-# TAB 4: DEDICATED AI DIAGNOSTICS LAB
+# TAB 4: MULTI-PROVIDER AI COMMAND CENTER & LAB
 # ==========================================
 def render_ai_lab_tab(glossary_pairs):
+    refresh_provider_registry_from_secrets()
     glossary_pairs = glossary_pairs or []
 
-    st.subheader("🧪 مختبر فحص الذكاء الاصطناعي والنماذج الحية")
-    st.caption("بيئة اختبار معزولة تماماً لفحص المفاتيح والنماذج والمسرد المجهري دون لمس Google Drive أو Google Sheets.")
-    with st.container(border=True):
-        c_diag1, c_diag2 = st.columns([1.2, 2])
-        if c_diag1.button("🔍 فحص المفاتيح والنماذج الحية", use_container_width=True, key="ai_lab_check_models"):
-            keys = get_api_key_list()
-            models = get_filtered_live_models(force_refresh=True)
-            admin_models = get_admin_best_models(force_refresh=True)
-            st.info(
-                f"🔑 عدد المفاتيح المفعّلة: **{len(keys)}**\n\n"
-                f"⚡ **نماذج خط العمل (المتطوعون):**\n`{', '.join(models)}`\n\n"
-                f"👑 **نماذج مترجم الإدارة (Pro أولاً):**\n`{', '.join(admin_models)}`"
-            )
+    st.subheader("🎛️ مركز قيادة مزودي الذكاء الاصطناعي (Multi-Provider Command Center)")
+    st.caption(
+        "مراقبة حية لجميع المزودين (Gemini / Groq / Cloudflare وأي مزود إضافي) والتحكم في استراتيجية التوجيه "
+        "وفحص جودة العربية دون لمس Google Drive أو Google Sheets."
+    )
 
-        sample_en = c_diag2.text_area(
-            "نص إنجليزي تجريبي للاختبار السريع:",
-            value="Recovery begins when we surrender our self-will and ask our Higher Power for help.",
-            height=100,
+    # ---------------------------------------------------------
+    # 1. LIVE PROVIDER STATUS TABLE & COOLDOWN TELEMETRY
+    # ---------------------------------------------------------
+    telemetry_rows = get_provider_telemetry_snapshot()
+
+    table_display = []
+    auth_alerts = []
+    for row in telemetry_rows:
+        models_list = row.get("models") or []
+        models_preview = ", ".join(models_list[:4]) + (f" (+{len(models_list) - 4})" if len(models_list) > 4 else "")
+        cd_s = int(row.get("cooldown_sec", 0) or 0)
+        if row.get("status_badge") == "🔑 Invalid Key":
+            auth_alerts.append(f"**{row['provider_name']}**: {row.get('last_error', 'مفتاح غير صالح')}")
+
+        table_display.append({
+            "المزود": row["provider_name"],
+            "الحالة": row["status_badge"],
+            "المفاتيح": row["active_keys"],
+            "القنوات الجاهزة": f"{row['ready_buckets']}/{row['total_buckets']}",
+            "النماذج الحية المكتشفة": models_preview or "—",
+            "نجاح": row["success"],
+            "429 (RPM)": row["rpm_429"],
+            "نفاد يومي (RPD)": row["rpd_exhausted"],
+            "متوسط الزمن (ث)": row["avg_latency_s"],
+            "التهدئة المتبقية (ث)": cd_s,
+        })
+
+    if auth_alerts:
+        st.error("🔑 **تنبيه مصادقة (Invalid Key):** " + " | ".join(auth_alerts))
+
+    st.dataframe(
+        pd.DataFrame(table_display),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    # Action Row: Refresh Discovery & Clear Cooldowns + Gemini Model Inspection
+    c_act1, c_act2 = st.columns([1.4, 1.4])
+    if c_act1.button(
+        "🔄 Refresh Discovery & Clear Cooldowns",
+        type="primary",
+        use_container_width=True,
+        key="ai_lab_refresh_cooldowns",
+    ):
+        with st.spinner("جاري تحديث اكتشاف النماذج الحية وتصفير فترات التهدئة..."):
+            reset_provider_cooldowns(refresh_discovery=True)
+        st.toast("تم تحديث النماذج الحية وتصفير فترات التهدئة بنجاح!", icon="✅")
+        st.rerun()
+
+    if c_act2.button(
+        "🔍 فحص تفاصيل نماذج Gemini (Bulk & Pro)",
+        use_container_width=True,
+        key="ai_lab_check_models",
+    ):
+        g_keys = get_api_key_list()
+        bulk_models = get_filtered_live_models(force_refresh=True)
+        admin_models = get_admin_best_models(force_refresh=True)
+        st.info(
+            f"🔑 **مفاتيح Gemini المفعّلة:** {len(g_keys)}\n\n"
+            f"⚡ **نماذج خط العمل (Flash / Flash-Lite):** `{', '.join(bulk_models) or '—'}`\n\n"
+            f"👑 **نماذج مترجم الإدارة (Pro أولاً):** `{', '.join(admin_models) or '—'}`"
+        )
+
+    # ---------------------------------------------------------
+    # 2. RUNTIME ROUTING STRATEGY & SESSION PROVIDER TOGGLES
+    # ---------------------------------------------------------
+    st.divider()
+    st.markdown("### 🧭 استراتيجية التوجيه والتحكم الفوري بالجلسة")
+    with st.container(border=True):
+        strategy_keys = list(VALID_ROUTING_STRATEGIES.keys())
+        cur_strategy = get_routing_strategy()
+        new_strategy = st.radio(
+            "استراتيجية توزيع المهام بين المزودين:",
+            options=strategy_keys,
+            index=strategy_keys.index(cur_strategy) if cur_strategy in strategy_keys else 0,
+            format_func=lambda k: VALID_ROUTING_STRATEGIES[k],
+            key="ai_lab_routing_strategy_radio",
+        )
+        if new_strategy != cur_strategy:
+            set_routing_strategy(new_strategy)
+            st.toast(f"تم تفعيل الاستراتيجية: {VALID_ROUTING_STRATEGIES[new_strategy]}", icon="🧭")
+            st.rerun()
+
+        configured_rows = [r for r in telemetry_rows if r.get("configured")]
+        if configured_rows:
+            st.markdown("**تفعيل / إيقاف مؤقت لكل مزود خلال الجلسة الحالية:**")
+            toggle_cols = st.columns(min(len(configured_rows), 4))
+            for idx, r in enumerate(configured_rows):
+                col = toggle_cols[idx % len(toggle_cols)]
+                pid = r["provider_id"]
+                cur_enabled = bool(r.get("enabled", True))
+                new_enabled = col.toggle(
+                    f"{r['provider_name']} ({r['active_keys']}🔑)",
+                    value=cur_enabled,
+                    key=f"ai_lab_toggle_{pid}",
+                )
+                if new_enabled != cur_enabled:
+                    set_provider_enabled(pid, new_enabled)
+                    st.rerun()
+        else:
+            st.warning("⚠️ لم يتم إعداد أي مزود ذكاء اصطناعي في Streamlit Secrets بعد.")
+
+    # ---------------------------------------------------------
+    # 3. LIVE DIAGNOSTICS: TEST EACH PROVIDER + FULL 2-PASS TEST
+    # ---------------------------------------------------------
+    st.divider()
+    st.markdown("### 🧪 اختبار حي لجودة العربية والنقاء والسرعة")
+    with st.container(border=True):
+        sample_en = st.text_area(
+            "نص تعافي تجريبي (12-Step) للاختبار الفوري:",
+            value=(
+                "Recovery begins when we surrender our self-will, admit our powerlessness, "
+                "and make living amends with the help of our Higher Power and sponsor."
+            ),
+            height=95,
             key="ai_lab_sample_input",
         )
-        if st.button("⚡ اختبار ترجمة فوري (بدون لمس Drive)", type="primary", key="ai_lab_run_sample"):
-            with st.spinner("جاري اختبار محرك الترجمة..."):
+
+        btn_c1, btn_c2 = st.columns(2)
+        run_test_each = btn_c1.button(
+            "🧪 Test Each Provider",
+            type="primary",
+            use_container_width=True,
+            key="ai_lab_test_each_provider",
+        )
+        run_test_pipeline = btn_c2.button(
+            "⚡ اختبار مسار 2-Pass الكامل (Two-Brain)",
+            use_container_width=True,
+            key="ai_lab_run_sample",
+        )
+
+        if run_test_each:
+            active_pids = get_configured_providers(include_disabled=False)
+            if not active_pids:
+                st.error("❌ لا يوجد أي مزود نشط ومفعّل حالياً للاختبار.")
+            else:
+                st.markdown("#### 📊 نتائج فحص كل مزود على حدة")
+                for pid in active_pids:
+                    with st.spinner(f"جاري اختبار المزود `{pid}`..."):
+                        res = test_provider_sample_for_lab(pid, sample_en, glossary_pairs)
+                    with st.container(border=True):
+                        if res.get("ok"):
+                            purity_badge = "🟢 نقاء العربية: سليم" if res.get("purity_ok") else f"🔴 تحذير نقاء: {res.get('purity_note')}"
+                            st.success(
+                                f"✅ **{res.get('model_label')}** — الزمن: **{res.get('elapsed')} ثانية** | {purity_badge}"
+                            )
+                            safe_ar = html_lib.escape(res.get("arabic", ""))
+                            st.markdown(
+                                f"<div dir='rtl' style='text-align:right;font-family:\"Cairo\",sans-serif;"
+                                f"font-size:1.05rem;line-height:1.9;padding:8px 12px;background:#f8fafc;"
+                                f"color:#0f172a;border-radius:6px;border-right:4px solid #10B981;'>{safe_ar}</div>",
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.error(
+                                f"❌ **{res.get('model_label')}** ({res.get('elapsed')}ث) — فشل الاختبار: `{res.get('error')}`"
+                            )
+
+        if run_test_pipeline:
+            with st.spinner("جاري اختبار المسار الكامل (Pass 1 + Pass 2 + القاموس)..."):
                 res = test_ai_engine_sample(sample_en, glossary_pairs)
-                if res.get("ok"):
-                    st.success(f"✅ نجح في **{res['elapsed']} ثانية** عبر النموذج `{res['model']}`")
-                    st.markdown(f"**الترجمة:** {res['arabic']}")
-                    st.caption(f"💡 المسرد المطابق: {res['glossary_notes']}")
-                else:
-                    st.error(f"❌ فشل الاختبار: {res.get('error')}")
+            if res.get("ok"):
+                purity_txt = "🟢 سليم" if res.get("purity_ok", True) else f"🔴 {res.get('purity_note')}"
+                st.success(
+                    f"✅ نجح في **{res['elapsed']} ثانية** عبر `{res['model']}` | النقاء: {purity_txt}"
+                )
+                safe_ar = html_lib.escape(res.get("arabic", ""))
+                st.markdown(
+                    f"<div dir='rtl' style='text-align:right;font-family:\"Cairo\",sans-serif;"
+                    f"font-size:1.05rem;line-height:1.9;padding:10px 14px;background:#f8fafc;"
+                    f"color:#0f172a;border-radius:6px;border-right:4px solid #10B981;'>{safe_ar}</div>",
+                    unsafe_allow_html=True,
+                )
+                st.caption(f"💡 المسرد المطابق: {res['glossary_notes']}")
+                if res.get("failover_notes"):
+                    st.caption("🔀 " + " | ".join(res["failover_notes"]))
+            else:
+                st.error(f"❌ فشل الاختبار: {res.get('error')}")
