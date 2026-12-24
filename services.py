@@ -89,6 +89,11 @@ _MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
 _TERMINAL_PUNCT_RE = re.compile(r'(?:(?<!\.)\.|[!؟\?:])[»”"\'\)\]]*$')
 _CONTINUATION_END_RE = re.compile(r"(?:\.\.\.|…|[,،؛;\-–—])\s*$")
 _LIST_OR_SIG_START_RE = re.compile(r"^\s*(?:\d+[\.\)\-]|[-–—•●◦▪▫])\s*")
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+_LEADING_ARTICLE_NUM_RE = re.compile(
+    r"^\s*(?:#|article\s*|مقالة\s*)?(\d{1,3})(?:\s*[\.\-\)_:]|\s+)",
+    re.IGNORECASE,
+)
 
 _EN_DANGLING_WORDS = {
     "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "with",
@@ -163,8 +168,25 @@ def clear_all_caches():
 
 
 # ==========================================
-# 3. DATE, PHASE, URL & DIFF UTILITIES
+# 3. NATURAL SORTING, DATE, PHASE, URL & DIFF UTILITIES
 # ==========================================
+def extract_article_number(doc_name: str):
+    """Extracts leading article number (1..999) from filenames like '3. DDDD_T - 712 - ...'."""
+    m = _LEADING_ARTICLE_NUM_RE.match(str(doc_name or ""))
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except Exception:
+        return None
+
+
+def natural_sort_key(text: str):
+    """Natural human sort key so '2. Title' always precedes '10. Title' and numbered items precede unnumbered."""
+    parts = _NATURAL_SPLIT_RE.split(str(text or "").strip().lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
 def parse_sheet_date(d_str):
     if not d_str:
         return None
@@ -1125,7 +1147,9 @@ def list_drive_folders(parent_id=None):
     if parent_id:
         q = f"'{parent_id}' in parents and " + q
     res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
-    return res.get("files", [])
+    files = res.get("files", [])
+    files.sort(key=lambda f: natural_sort_key(f.get("name", "")))
+    return files
 
 
 @st.cache_data(ttl=120)
@@ -1135,7 +1159,9 @@ def list_drive_docs(parent_id):
         return []
     q = f"'{parent_id}' in parents and mimeType='application/vnd.google-apps.document' and trashed=false"
     res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
-    return res.get("files", [])
+    files = res.get("files", [])
+    files.sort(key=lambda f: natural_sort_key(f.get("name", "")))
+    return files
 
 
 @st.cache_data(ttl=120)
@@ -1151,7 +1177,9 @@ def list_drive_word_files(parent_id):
             "and trashed=false"
         )
         res = drive_svc.files().list(q=q, fields="files(id, name)", pageSize=100).execute()
-        return res.get("files", [])
+        files = res.get("files", [])
+        files.sort(key=lambda f: natural_sort_key(f.get("name", "")))
+        return files
     except Exception:
         _reset_thread_google_services()
         return []
