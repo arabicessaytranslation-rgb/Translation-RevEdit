@@ -58,12 +58,14 @@ ADMIN_STAGES = [
 
 VALID_DOC_PROFILES = {"auto", "typical", "special"}
 VALID_TABLE_OUTPUTS = {"native_table", "bullets"}
-VALID_CLEAN_PDF_MODES = {"off", "on"}
+VALID_CLEAN_PDF_MODES = {"auto", "off", "on"}
 DEFAULT_FORMAT_PREFS = {
     "doc_profile": "auto",
     "table_output": "native_table",
-    "clean_pdf_breaks": "off",
+    "clean_pdf_breaks": "auto",
 }
+
+AUTO_CLEAN_PDF_MIN_BROKEN_LINES = 4
 
 _NUMBERED_GLYPH_TYPES = {
     "DECIMAL",
@@ -1168,11 +1170,11 @@ def get_doc_format_prefs(file_id: str) -> dict:
         props = meta.get("appProperties") or {}
         doc_profile = str(props.get("doc_profile", "auto")).strip().lower()
         table_output = str(props.get("table_output", "native_table")).strip().lower()
-        clean_pdf_breaks = str(props.get("clean_pdf_breaks", "off")).strip().lower()
+        clean_pdf_breaks = str(props.get("clean_pdf_breaks", "auto")).strip().lower()
         return {
             "doc_profile": doc_profile if doc_profile in VALID_DOC_PROFILES else "auto",
             "table_output": table_output if table_output in VALID_TABLE_OUTPUTS else "native_table",
-            "clean_pdf_breaks": clean_pdf_breaks if clean_pdf_breaks in VALID_CLEAN_PDF_MODES else "off",
+            "clean_pdf_breaks": clean_pdf_breaks if clean_pdf_breaks in VALID_CLEAN_PDF_MODES else "auto",
         }
     except Exception:
         return dict(DEFAULT_FORMAT_PREFS)
@@ -1367,7 +1369,7 @@ def rejoin_broken_pdf_lines(blocks) -> list:
 def detect_broken_pdf_lines(blocks) -> dict:
     """
     Inspects blocks without modifying Drive and reports how many broken PDF lines
-    would be rejoined if the Admin enables 'clean_pdf_breaks'.
+    would be rejoined if PDF-line cleaning is active ('auto' or 'on').
     """
     blocks = blocks or []
     sep_idx = next(
@@ -1401,11 +1403,28 @@ def detect_broken_pdf_lines(blocks) -> dict:
     }
 
 
+def _blocks_contain_arabic(blocks) -> bool:
+    for b in blocks or []:
+        if not isinstance(b, dict):
+            if re.search(r"[\u0600-\u06FF]", str(b or "")):
+                return True
+            continue
+        if re.search(r"[\u0600-\u06FF]", str(b.get("text", ""))):
+            return True
+        if b.get("block_type") == "table":
+            for r in b.get("table_rows") or []:
+                if isinstance(r, list):
+                    for c in r:
+                        if re.search(r"[\u0600-\u06FF]", str(c or "")):
+                            return True
+    return False
+
+
 def analyze_doc_structure(blocks) -> dict:
     """Counts tables, headings, list items, and broken PDF line-breaks in a document."""
     blocks = blocks or []
     sep_idx = next(
-        (idx for idx, b in enumerate(blocks) if DOC_SEPARATOR in str(b.get("text", ""))),
+        (idx for idx, b in enumerate(blocks) if isinstance(b, dict) and DOC_SEPARATOR in str(b.get("text", ""))),
         None,
     )
     if sep_idx is not None:
@@ -1440,6 +1459,10 @@ def analyze_doc_structure(blocks) -> dict:
 
     lists_total = bullets + numbered
     pdf_info = detect_broken_pdf_lines(blocks)
+    has_arabic = _blocks_contain_arabic(blocks)
+    auto_clean_eligible = bool(
+        (not has_arabic) and pdf_info["broken_count"] >= AUTO_CLEAN_PDF_MIN_BROKEN_LINES
+    )
     return {
         "tables": tables,
         "headings": headings,
@@ -1452,15 +1475,19 @@ def analyze_doc_structure(blocks) -> dict:
         "is_special": bool(tables > 0 or headings > 0 or lists_total > 0),
         "broken_lines": pdf_info["broken_count"],
         "has_broken_lines": pdf_info["has_broken_lines"],
+        "auto_clean_eligible": auto_clean_eligible,
         "cleaned_block_count": pdf_info["cleaned_block_count"],
         "broken_preview": pdf_info["preview_snippets"],
     }
 
 
-def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto", clean_pdf_breaks: str = "off"):
+def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto", clean_pdf_breaks: str = "auto"):
     """
-    Applies the Admin's doc_profile and opt-in clean_pdf_breaks preferences:
-    - clean_pdf_breaks == 'on': runs conservative broken-line rejoining first.
+    Applies the Admin's doc_profile and clean_pdf_breaks preferences (Failure Mitigation #10):
+    - clean_pdf_breaks == 'auto': runs conservative broken-line rejoining ONLY when the
+      document has ZERO Arabic blocks (fresh English source) AND broken_count >= 4.
+    - clean_pdf_breaks == 'on': always runs conservative broken-line rejoining.
+    - clean_pdf_breaks == 'off': leaves line breaks untouched.
     - doc_profile == 'auto' / 'special': keeps all structured block types.
     - doc_profile == 'typical': flattens headings, lists, and tables to plain paragraphs.
     """
@@ -1468,8 +1495,14 @@ def apply_doc_profile_to_blocks(blocks, doc_profile: str = "auto", clean_pdf_bre
         return []
 
     working = list(blocks)
-    if str(clean_pdf_breaks or "off").strip().lower() == "on":
+    clean_mode = str(clean_pdf_breaks or "auto").strip().lower()
+    if clean_mode == "on":
         working = rejoin_broken_pdf_lines(working)
+    elif clean_mode == "auto":
+        if not _blocks_contain_arabic(working):
+            pdf_diag = detect_broken_pdf_lines(working)
+            if int(pdf_diag.get("broken_count", 0)) >= AUTO_CLEAN_PDF_MIN_BROKEN_LINES:
+                working = rejoin_broken_pdf_lines(working)
 
     prof = str(doc_profile or "auto").strip().lower()
     if prof != "typical":
@@ -2192,18 +2225,6 @@ def _execute_structured_docs_push(docs_svc, file_id: str, blocks: list):
             docs_svc.documents().batchUpdate(
                 documentId=file_id, body={"requests": pass2_reqs}
             ).execute()
-
-
-def _blocks_contain_arabic(blocks) -> bool:
-    for b in blocks or []:
-        if b.get("block_type") == "table":
-            for r in b.get("table_rows") or []:
-                for c in r:
-                    if re.search(r"[\u0600-\u06FF]", str(c or "")):
-                        return True
-        elif re.search(r"[\u0600-\u06FF]", str(b.get("text", ""))):
-            return True
-    return False
 
 
 def push_to_drive_clean(file_id: str, finalized_paragraphs, table_output: str = "native_table"):
