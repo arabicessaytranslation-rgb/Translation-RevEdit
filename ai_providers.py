@@ -1,170 +1,164 @@
-from __future__ import annotations
-
 from datetime import datetime, timezone
 import hashlib
 import json
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, Optional, Type
 
 from pydantic import BaseModel
 import requests
 
 try:
-    import streamlit as st
-except ImportError:  # pragma: no cover
-    st = None
-
-try:
-    from streamlit.runtime.scriptrunner import get_script_run_ctx as _get_script_run_ctx
-except Exception:
-    try:
-        from streamlit.runtime.scriptrunner.script_run_context import (
-            get_script_run_ctx as _get_script_run_ctx,
-        )
-    except Exception:
-        _get_script_run_ctx = None
-
-try:
     from google import genai
     from google.genai import types as genai_types
-
     GENAI_AVAILABLE = True
 except ImportError:
     genai = None
     genai_types = None
     GENAI_AVAILABLE = False
 
+try:
+    import streamlit as st
+    STREAMLIT_AVAILABLE = True
+except ImportError:
+    st = None
+    STREAMLIT_AVAILABLE = False
+
 
 # ==========================================
-# 1. EXCEPTIONS
+# 1. CUSTOM EXCEPTIONS
 # ==========================================
-class ProviderError(RuntimeError):
-    """Base error raised by the multi-provider AI router."""
+class TruncatedOutputError(RuntimeError):
+    """Raised immediately when a model stops due to max_tokens / length truncation."""
 
-
-class TruncatedOutputError(ProviderError):
-    """Raised when a model hits max_tokens / MAX_TOKENS or truncates JSON output."""
-
-    def __init__(self, message: str, model_tag: str = ""):
+    def __init__(self, message: str, model_label: str = "", raw_preview: str = ""):
         super().__init__(message)
-        self.model_tag = model_tag
+        self.model_label = model_label
+        self.raw_preview = raw_preview
 
 
-class SchemaValidationError(ProviderError):
-    """Raised when JSON parsing or Pydantic validation fails."""
+class ArabicPurityError(ValueError):
+    """Raised when Arabic output leaks CJK/Cyrillic, <think> tags, raw **, or untranslated English."""
 
-
-class PurityViolationError(ProviderError):
-    """Raised when output violates Arabic purity rules."""
-
-
-class AllProvidersExhaustedError(ProviderError):
-    """Raised when every healthy bucket across all allowed providers is exhausted or cooling down."""
-
-    def __init__(self, message: str, shortest_cooldown_s: int = 0, last_error: str = ""):
+    def __init__(self, message: str, reason: str = ""):
         super().__init__(message)
-        self.shortest_cooldown_s = max(0, int(shortest_cooldown_s or 0))
-        self.last_error = last_error or ""
+        self.reason = reason
+
+
+class AllProvidersExhaustedError(RuntimeError):
+    """Raised when every healthy bucket across all enabled providers is exhausted or cooling down."""
+
+    def __init__(self, message: str, shortest_cooldown_sec: int = 0, errors: Optional[list[str]] = None):
+        super().__init__(message)
+        self.shortest_cooldown_sec = max(0, int(shortest_cooldown_sec or 0))
+        self.errors = list(errors or [])
 
 
 # ==========================================
-# 2. CONSTANTS, CURATED FALLBACKS & FILTERS
+# 2. PROVIDER CONSTANTS & MODEL POLICIES
 # ==========================================
+PROVIDER_GEMINI = "gemini"
+PROVIDER_GROQ = "groq"
+PROVIDER_CLOUDFLARE = "cloudflare"
+PROVIDER_COHERE = "cohere"
+PROVIDER_MISTRAL = "mistral"
+PROVIDER_OPENROUTER = "openrouter"
+
+BUILTIN_PROVIDER_ORDER = (
+    PROVIDER_GEMINI,
+    PROVIDER_GROQ,
+    PROVIDER_CLOUDFLARE,
+    PROVIDER_COHERE,
+    PROVIDER_MISTRAL,
+    PROVIDER_OPENROUTER,
+)
+
 PROVIDER_DISPLAY_NAMES = {
-    "gemini": "Gemini",
-    "groq": "Groq",
-    "cloudflare": "Cloudflare",
-    "cohere": "Cohere",
-    "mistral": "Mistral",
-    "openrouter": "OpenRouter",
+    PROVIDER_GEMINI: "Gemini",
+    PROVIDER_GROQ: "Groq",
+    PROVIDER_CLOUDFLARE: "Cloudflare",
+    PROVIDER_COHERE: "Cohere",
+    PROVIDER_MISTRAL: "Mistral",
+    PROVIDER_OPENROUTER: "OpenRouter",
 }
 
-PROVIDER_BASE_TIERS = {
-    "gemini": 1,
-    "groq": 1,
-    "cohere": 2,
-    "mistral": 2,
-    "openrouter": 2,
-    "custom": 2,
-    "cloudflare": 3,
+VALID_ROUTING_STRATEGIES = {
+    "two_brain": "🧠 Two-Brain Adversarial (Groq Pass 1 ➔ Gemini Pass 2/Review — موصى به)",
+    "gemini_first": "💎 Gemini-First Cascade (Gemini ➔ Groq ➔ Cloudflare)",
+    "groq_first": "⚡ Groq-First Cascade (Groq ➔ Cloudflare ➔ Gemini)",
 }
 
-# Batch-packing limits (words, blocks) tuned per provider TPM/context characteristics
-PROVIDER_BATCH_LIMITS = {
-    "gemini": (1500, 45),
-    "cloudflare": (1500, 45),
-    "groq": (750, 35),
-    "cohere": (1100, 40),
-    "mistral": (1100, 40),
-    "openrouter": (900, 35),
-    "custom": (800, 35),
+# Bucket states
+STATE_READY = "READY"
+STATE_RPM_COOLDOWN = "RPM_COOLDOWN"
+STATE_RPD_EXHAUSTED = "RPD_EXHAUSTED"
+STATE_AUTH_INVALID = "AUTH_INVALID"
+STATE_MODEL_QUARANTINED = "MODEL_QUARANTINED"
+
+# Timing & limits
+GEMINI_TIMEOUT_MS = 65000
+HTTP_TIMEOUT_SECONDS = 65
+DISCOVERY_TIMEOUT_SECONDS = 15
+DISCOVERY_TTL_SECONDS = 3600
+MODEL_QUARANTINE_SECONDS = 2700  # 45 minutes
+DEFAULT_RPM_COOLDOWN_SECONDS = 60
+DEFAULT_RPD_COOLDOWN_SECONDS = 18000  # 5 hours
+MAX_CONSECUTIVE_429_BEFORE_RPD = 3
+MAX_CONSECUTIVE_SCHEMA_FAILURES = 3
+BUCKET_LOCK_POLL_MAX_SECONDS = 12.0
+BUCKET_LOCK_POLL_STEP_SECONDS = 0.25
+
+# Output caps per provider (Failure Mitigation #1)
+PROVIDER_MAX_TOKENS = {
+    PROVIDER_GEMINI: 8192,
+    PROVIDER_GROQ: 8192,
+    PROVIDER_CLOUDFLARE: 4096,
+    PROVIDER_COHERE: 4096,
+    PROVIDER_MISTRAL: 8192,
+    PROVIDER_OPENROUTER: 8192,
 }
 
-DEFAULT_MAX_OUTPUT_TOKENS = {
-    "gemini": 8192,
-    "groq": 8192,
-    "cloudflare": 4096,
-    "cohere": 4096,
-    "mistral": 8192,
-    "openrouter": 4096,
-    "custom": 4096,
-}
-
-HTTP_TIMEOUT_CONNECT_S = 15
-HTTP_TIMEOUT_READ_S = 70
-GEMINI_REQUEST_TIMEOUT_MS = 65000
-
-MODEL_DISCOVERY_TTL_SECONDS = 3600
-DISCOVERY_RETRY_COOLDOWN_SECONDS = 60
-MODEL_QUARANTINE_TTL_SECONDS = 2700  # 45 minutes
-SCHEMA_QUARANTINE_TTL_SECONDS = 1200  # 20 minutes after 3 consecutive schema failures
-RPM_COOLDOWN_SECONDS = 60
-RPD_COOLDOWN_SECONDS = 18000  # 5 hours (Gemini / generic)
-ESCALATED_RPD_COOLDOWN_SECONDS = 14400  # 4 hours after 3 consecutive 429s
-DEFAULT_CALL_WALL_CLOCK_SECONDS = 150.0
-DEFAULT_MAX_HOPS = 10
-
-VALID_ROUTING_STRATEGIES = ("two_brain", "gemini_first", "groq_first")
-
-# Gemini model filters (excludes legacy/retired & non-text models)
+# Gemini model filters & fallbacks
 GEMINI_EXCLUDED_TAGS = (
     "omni", "image", "imagen", "tts", "live", "audio", "transcribe",
     "embed", "embedding", "lyria", "nano-banana", "veo", "preview",
     "exp", "thinking", "legacy", "robotics", "aqa", "vision", "gemma",
     "learnlm", "computer-use", "deep-research", "-001",
 )
-_GEMINI_LEGACY_VERSION_RE = re.compile(r"(?:^|[-_])(?:1\.0|1\.5|2\.0)(?:$|[-_])")
+_GEMINI_LEGACY_VERSION_RE = re.compile(r"(?:^|[-_])(?:1\.0|1\.5|2\.0)(?:\$|[-_])")
 _GEMINI_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
-_DATED_VARIANT_RE = re.compile(r"(?:-\d{3,}$|-\d{2}-\d{4}$|-\d{4}-\d{2}-\d{2}$)")
+_DATED_VARIANT_RE = re.compile(r"(?:-\d{3,}\$|-\d{2}-\d{4}$\vert{}-\d{4}-\d{2}-\d{2}$)")
 
-GEMINI_FALLBACK_MODELS = [
+GEMINI_FALLBACK_BULK = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
-GEMINI_ADMIN_FALLBACK_MODELS = [
+GEMINI_FALLBACK_ADMIN = [
     "gemini-2.5-pro",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
 
-# Groq model filters (excludes audio/guard/vision/tiny <14B models)
+# Groq model filters & fallbacks
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_EXCLUDED_TAGS = (
     "whisper", "tts", "guard", "safeguard", "prompt-guard", "vision",
-    "embed", "embedding", "audio", "transcribe", "playai", "orpheus",
-    "rerank", "moderat", "ocr", "compound-beta-mini", "distil-whisper",
-    "-vl", "vl-",
+    "playai", "orpheus", "distil", "embed", "rerank", "audio", "speech",
+    "compound", "allam", "8b-instant", "instant", "specdec", "tool-use",
 )
+_TINY_MODEL_SIZE_RE = re.compile(r"(?:^|[-_/])(?:0\.5|1|1\.5|2|3|4|7|8|9|11|12|13)b(?:\$|[-_/])", re.IGNORECASE)
+
 GROQ_FALLBACK_MODELS = [
     "qwen/qwen3-32b",
     "openai/gpt-oss-120b",
     "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
     "meta-llama/llama-4-scout-17b-16e-instruct",
-    "openai/gpt-oss-20b",
+    "moonshotai/kimi-k2-instruct",
 ]
 
-# Cloudflare Workers AI curated Neuron-efficient Arabic-strong pool (Tier 3 overflow)
+# Cloudflare Workers AI curated Neuron-efficient Arabic-strong models (Tier 3 Overflow)
 CLOUDFLARE_CURATED_MODELS = [
     "@cf/mistralai/mistral-small-3.1-24b-instruct",
     "@cf/google/gemma-4-26b-a4b-it",
@@ -172,9 +166,9 @@ CLOUDFLARE_CURATED_MODELS = [
     "@cf/qwen/qwen3-30b-a3b-fp8",
 ]
 
-# Optional no-card OpenAI-compatible provider defaults
+# Optional no-card providers (silently skipped unless configured in secrets)
 COHERE_BASE_URL = "https://api.cohere.ai/compatibility/v1"
-COHERE_FALLBACK_MODELS = [
+COHERE_CURATED_MODELS = [
     "command-a-03-2025",
     "command-r-plus-08-2024",
     "command-r-08-2024",
@@ -182,172 +176,140 @@ COHERE_FALLBACK_MODELS = [
 
 MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
 MISTRAL_FALLBACK_MODELS = [
-    "mistral-large-latest",
     "mistral-small-latest",
+    "mistral-medium-latest",
+    "mistral-large-latest",
 ]
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-OPENROUTER_FALLBACK_MODELS = [
+OPENROUTER_FALLBACK_FREE_MODELS = [
+    "qwen/qwen3-235b-a22b:free",
     "meta-llama/llama-3.3-70b-instruct:free",
     "mistralai/mistral-small-3.1-24b-instruct:free",
     "google/gemma-3-27b-it:free",
 ]
 
-# Shared exclusion keywords for OpenAI-compatible discovery
-OPENAI_EXCLUDED_TAGS = (
-    "whisper", "tts", "guard", "safeguard", "prompt-guard", "vision",
-    "embed", "embedding", "audio", "transcribe", "rerank", "moderat",
-    "image", "imagen", "flux", "sdxl", "sora", "veo", "ocr",
-    "playai", "orpheus", "command-light", "pixtral", "voxtral",
-)
-
-# Purity & classification regexes
+# Purity & JSON cleanup regexes (Failure Mitigations #5 & #6)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*\$", re.DOTALL | re.IGNORECASE)
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]")
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_THINK_TAG_LEFTOVER_RE = re.compile(r"</?\s*think\s*>", re.IGNORECASE)
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
-_PARAM_SIZE_RE = re.compile(r"(?:^|[-_/:])(\d+(?:\.\d+)?)b(?=$|[-_/:])", re.IGNORECASE)
-_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
-_URL_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+")
-_EN_WORD_RE = re.compile(r"[a-zA-Z]+")
-_EN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}")
+_LATIN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}")
+_URL_OR_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+")
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
 
-# Error detection keywords
-_AUTH_INVALID_KEYWORDS = (
+# Error classification signatures (Failure Mitigation #9)
+_RPD_ERROR_KEYWORDS = (
+    "perday",
+    "generaterequestsperday",
+    "requestsperday",
+    "tokensperday",
+    "daily",
+    "limit: 0",
+    "limit\":0",
+    "10000 neurons",
+    "daily free allocation",
+    "free daily",
+    "exceeded your current quota",
+    "quota exceeded for metric",
+    "per_day",
+)
+_RPM_ERROR_KEYWORDS = (
+    "429",
+    "503",
+    "502",
+    "504",
+    "500",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "high demand",
+    "overloaded",
+    "temporarily unavailable",
+    "service unavailable",
+    "resource_exhausted",
+    "tokens per minute",
+    "requests per minute",
+    "timeout",
+    "timed out",
+)
+_AUTH_ERROR_KEYWORDS = (
+    "401",
+    "403",
     "invalid api key",
     "api_key_invalid",
     "api key not valid",
-    "invalid_api_key",
-    "authentication failed",
-    "invalid authentication",
+    "authentication",
     "unauthorized",
-    "unauthenticated",
-    "incorrect api key",
+    "permission_denied",
+    "invalid authentication",
     "invalid token",
-    "bad credentials",
 )
 _MODEL_UNAVAILABLE_KEYWORDS = (
     "404",
     "not found",
     "model_not_found",
-    "model not found",
-    "does not exist",
+    "model_decommissioned",
+    "decommissioned",
     "deprecated",
     "retired",
-    "decommissioned",
     "no longer available",
+    "does not exist",
     "is not found for api version",
-    "no such model",
-    "unknown model",
-    "model is not supported",
-    "not supported for generatecontent",
-    "response_schema",
-    "json schema",
-)
-_RPD_KEYWORDS = (
-    "perday",
-    "per_day",
-    "per day",
-    "generaterequestsperday",
-    "requestsperday",
-    "tokens per day",
-    "requests per day",
-    "daily",
-    "limit: 0",
-    "limit\":0",
-    "limit\": 0",
-    "10000 neurons",
-    "daily free allocation",
-    "daily allocation",
-    "daily quota",
-    "daily limit",
-    "free allocation exceeded",
-)
-_CF_NEURON_KEYWORDS = (
-    "neurons",
-    "free allocation",
-    "4006",
-    "40006",
-    "ai inference allocation",
-)
-_RPM_OR_TRANSIENT_KEYWORDS = (
-    "429",
-    "503",
-    "500",
-    "502",
-    "504",
-    "rate limit",
-    "rate_limit",
-    "too many requests",
-    "resource_exhausted",
-    "quota",
-    "high demand",
-    "overloaded",
-    "unavailable",
-    "timeout",
-    "timed out",
-    "connection reset",
-    "read timed out",
+    "not supported",
+    "unsupported model",
 )
 _JSON_MODE_UNSUPPORTED_KEYWORDS = (
-    "json_object",
-    "response_format",
-    "json mode",
-    "not support json",
-    "unsupported parameter",
     "json_validate_failed",
-    "failed to validate json",
-)
-_TRUNCATION_ERROR_KEYWORDS = (
-    "max_tokens",
-    "max completion tokens",
-    "output token limit",
-    "truncated",
+    "response_format",
+    "failed to generate json",
+    "json mode is not supported",
+    "unsupported parameter",
 )
 
-# Fields exempt from 3+ Latin word English-leakage checks (still checked for foreign scripts / <think>)
-_DEFAULT_LATIN_ALLOWED_FIELDS = {
-    "reasoning",
-    "audit_notes",
-    "narrator_gender",
-    "speaker_perspective",
-    "tone_and_genre",
-    "key_entities_and_pronouns",
-    "status",
-    "id",
-    "row_id",
+# Fields validated for Arabic purity (deliberately excludes reasoning/audit_notes/status)
+_ARABIC_DELIVERABLE_FIELDS = {
+    "arabic_translation",
+    "polished_arabic",
+    "suggested_arabic",
+    "cells",
 }
 
 
 # ==========================================
-# 3. THREAD-SAFE MODULE STATE
+# 3. THREAD-SAFE GLOBAL STATE & SECRETS SNAPSHOT
 # ==========================================
-_CONFIG_LOCK = threading.Lock()
-_REGISTRY_INITIALIZED = False
-_PROVIDERS_CONFIG: dict[str, dict[str, Any]] = {}
-_SECRET_VALUES_FOR_REDACTION: list[str] = []
-_ADMIN_SECRET_OVERRIDES: dict[str, str] = {"bulk": "", "admin": ""}
-_ROUTING_STRATEGY = "two_brain"
-_ENABLED_PROVIDERS: dict[str, bool] = {}
+_REGISTRY_LOCK = threading.Lock()
+_SECRETS_SNAPSHOT: dict[str, Any] = {
+    "initialized": False,
+    "gemini_keys": [],
+    "gemini_active_model": "",
+    "gemini_admin_model": "",
+    "groq_keys": [],
+    "cloudflare_accounts": [],  # list of {"account_id": str, "api_token": str}
+    "cohere_keys": [],
+    "mistral_keys": [],
+    "openrouter_keys": [],
+    "custom_providers": {},  # provider_id -> {"label": str, "base_url": str, "keys": list[str], "models": list[str]}
+}
 
 _DISCOVERY_LOCK = threading.Lock()
-# (provider_id, key_fp, is_admin) -> {"models": [...], "discovered_set": set(), "ts": float}
-_DISCOVERY_CACHE: dict[tuple[str, str, bool], dict[str, Any]] = {}
-_LAST_FORCE_REFRESH_TS: dict[str, float] = {}
+_DISCOVERY_CACHE: dict[str, dict[str, Any]] = {}  # key -> {"models": list[str], "discovered_set": set, "ts": float}
 
-_BUCKET_LOCK = threading.Lock()
-# f"{provider_id}:{key_fp}:{model_name}" -> state dict
-_BUCKETS: dict[str, dict[str, Any]] = {}
-# (provider_id, key_fp) -> reason str
-_AUTH_INVALID_KEYS: dict[tuple[str, str], str] = {}
-# (provider_id, model_name) -> expiry timestamp
-_QUARANTINED_MODELS: dict[tuple[str, str], float] = {}
+_STATE_LOCK = threading.Lock()
+_BUCKET_STATES: dict[tuple[str, str, str], dict[str, Any]] = {}
+_PROVIDER_TELEMETRY: dict[str, dict[str, Any]] = {}
+_MODEL_TELEMETRY: dict[tuple[str, str], dict[str, Any]] = {}
+_PROVIDER_CURSOR: dict[str, int] = {}
 
-_CURSOR_LOCK = threading.Lock()
-_KEY_CURSOR: dict[str, int] = {}
+_RUNTIME_CONFIG_LOCK = threading.Lock()
+_ROUTING_STRATEGY: str = "two_brain"
+_DISABLED_PROVIDERS: set[str] = set()
+
+_SCHEMA_HINT_LOCK = threading.Lock()
+_SCHEMA_HINT_CACHE: dict[Type[BaseModel], str] = {}
 
 _GEMINI_SAFETY_SETTINGS = []
-if GENAI_AVAILABLE and genai_types is not None:
+if GENAI_AVAILABLE:
     _GEMINI_SAFETY_SETTINGS = [
         genai_types.SafetySetting(
             category=genai_types.HarmCategory.HARM_CATEGORY_HARASSMENT,
@@ -368,556 +330,594 @@ if GENAI_AVAILABLE and genai_types is not None:
     ]
 
 
-# ==========================================
-# 4. UTILITY HELPERS
-# ==========================================
-def _key_fingerprint(api_key: str) -> str:
-    return hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:8]
-
-
-def _normalize_model_name(name: str) -> str:
-    return str(name or "").replace("models/", "").strip()
-
-
-def format_model_tag(provider_id: str, model_name: str) -> str:
-    with _CONFIG_LOCK:
-        cfg = _PROVIDERS_CONFIG.get(provider_id)
-        label = cfg["display_name"] if cfg else PROVIDER_DISPLAY_NAMES.get(provider_id, provider_id.title())
-    return f"[{label}] {_normalize_model_name(model_name)}"
-
-
-def sanitize_error_message(msg: Any) -> str:
-    """Scrubs any registered API key or token substrings out of error messages."""
-    text = str(msg or "")
-    if not text:
-        return ""
-    with _CONFIG_LOCK:
-        secrets_list = list(_SECRET_VALUES_FOR_REDACTION)
-    for sec in secrets_list:
-        if sec and len(sec) >= 8 and sec in text:
-            text = text.replace(sec, "***REDACTED***")
-    # Also redact common Bearer/key query patterns defensively
-    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", r"\1***REDACTED***", text, flags=re.IGNORECASE)
-    text = re.sub(r"([?&]key=)[A-Za-z0-9._\-]{12,}", r"\1***REDACTED***", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text[:360]
-
-
-def _seconds_until_next_utc_midnight() -> int:
-    now_utc = datetime.now(timezone.utc)
-    next_midnight = datetime(
-        now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc
-    ).timestamp() + 86400.0
-    diff = int(next_midnight - now_utc.timestamp())
-    return max(300, min(diff + 60, 86460))
-
-
-def _parse_duration_header(raw_val: Any) -> float | None:
-    """Parses Groq/HTTP reset headers like '2m59.56s', '7.66s', '500ms', '1h2m', or '12.5'."""
-    if raw_val is None:
-        return None
-    s = str(raw_val).strip()
-    if not s:
-        return None
-    try:
-        return max(0.0, float(s))
-    except ValueError:
-        pass
-    matches = _DURATION_TOKEN_RE.findall(s)
-    if not matches:
-        return None
-    total = 0.0
-    for num_str, unit in matches:
-        val = float(num_str)
-        u = unit.lower()
-        if u == "ms":
-            total += val / 1000.0
-        elif u == "s":
-            total += val
-        elif u == "m":
-            total += val * 60.0
-        elif u == "h":
-            total += val * 3600.0
-    return max(0.0, total)
-
-
-def _estimate_tokens(text: str) -> int:
-    """Conservative token estimate (Arabic averages ~1.5x English density)."""
-    if not text:
-        return 0
-    return max(1, int(len(text) / 3.0))
-
-
-def _is_on_streamlit_script_thread() -> bool:
-    if st is None:
-        return False
-    if _get_script_run_ctx is None:
-        return threading.current_thread() is threading.main_thread()
-    try:
-        return _get_script_run_ctx() is not None
-    except Exception:
-        return False
-
-
-def _parse_secret_list(raw_val: Any) -> list[str]:
+def _parse_key_list(raw_val: Any) -> list[str]:
     if raw_val is None:
         return []
     if isinstance(raw_val, str):
-        items = [x.strip() for x in raw_val.replace("\n", ",").split(",")]
-        return [x for x in items if x]
-    if isinstance(raw_val, (list, tuple, set)):
-        out = []
-        for x in raw_val:
-            s = str(x or "").strip()
-            if s:
-                out.append(s)
-        return out
-    return []
+        items = [x.strip() for x in raw_val.split(",") if x.strip()]
+    elif isinstance(raw_val, (list, tuple)):
+        items = [str(x).strip() for x in raw_val if str(x).strip()]
+    else:
+        s = str(raw_val).strip()
+        items = [s] if s else []
+    return list(dict.fromkeys(items))
 
 
-def _dedupe_preserve_order(items: list[str]) -> list[str]:
-    seen = set()
-    out = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+def _fingerprint_key(secret_val: str) -> str:
+    if not secret_val:
+        return "none"
+    return hashlib.sha256(secret_val.encode("utf-8")).hexdigest()[:10]
 
 
-# ==========================================
-# 5. MAIN-THREAD SECRETS SNAPSHOT (MITIGATION #11)
-# ==========================================
-def _read_secrets_dict_safe() -> dict[str, Any]:
-    if st is None or not _is_on_streamlit_script_thread():
-        return {}
+def _normalize_gemini_model_name(name: str) -> str:
+    return (name or "").replace("models/", "").strip()
+
+
+def format_model_label(provider_id: str, model_name: str) -> str:
+    """Returns clean display attribution like '[Groq] llama-3.3-70b-versatile'."""
+    pid = str(provider_id or "").strip().lower()
+    with _REGISTRY_LOCK:
+        custom_meta = _SECRETS_SNAPSHOT["custom_providers"].get(pid)
+    if custom_meta:
+        disp = custom_meta.get("label") or pid.title()
+    else:
+        disp = PROVIDER_DISPLAY_NAMES.get(pid, pid.title() or "AI")
+    clean_m = str(model_name or "").strip()
+    if pid == PROVIDER_CLOUDFLARE and clean_m.startswith("@cf/"):
+        parts = clean_m.split("/")
+        if len(parts) >= 3:
+            clean_m = parts[-1]
+    elif pid == PROVIDER_GEMINI:
+        clean_m = _normalize_gemini_model_name(clean_m)
+    return f"[{disp}] {clean_m}" if clean_m else f"[{disp}]"
+
+
+def _model_family_signature(provider_id: str, model_name: str) -> str:
+    """Produces a normalized signature so Pass 2 avoids the exact model that generated Pass 1."""
+    clean = str(model_name or "").strip().lower()
+    if clean.startswith("@cf/"):
+        clean = clean.split("/")[-1]
+    elif "/" in clean:
+        clean = clean.split("/")[-1]
+    return f"{str(provider_id or '').strip().lower()}:{clean}"
+
+
+def refresh_provider_registry_from_secrets() -> dict[str, Any]:
+    """
+    Safely snapshots all provider keys & settings from st.secrets on the main thread
+    into a module-level thread-safe dictionary (Failure Mitigation #11).
+    Worker threads NEVER touch st.secrets directly.
+    """
+    if not STREAMLIT_AVAILABLE or st is None:
+        with _REGISTRY_LOCK:
+            return dict(_SECRETS_SNAPSHOT)
+
     try:
-        return dict(st.secrets)
+        secrets_obj = st.secrets
     except Exception:
-        return {}
+        with _REGISTRY_LOCK:
+            return dict(_SECRETS_SNAPSHOT)
 
-
-def refresh_provider_registry_from_secrets(force: bool = False, only_if_empty: bool = False) -> bool:
-    """
-    Snapshots provider keys and endpoints from st.secrets into a thread-safe module cache.
-    Safe to call from Streamlit script threads; ThreadPoolExecutor worker threads skip st.secrets
-    and always read solely from the cached snapshot.
-    """
-    global _REGISTRY_INITIALIZED, _PROVIDERS_CONFIG, _SECRET_VALUES_FOR_REDACTION, _ADMIN_SECRET_OVERRIDES
-
-    with _CONFIG_LOCK:
-        if only_if_empty and _REGISTRY_INITIALIZED and _PROVIDERS_CONFIG:
-            return True
-        if not force and _REGISTRY_INITIALIZED and _PROVIDERS_CONFIG:
-            return True
-
-    if not _is_on_streamlit_script_thread():
-        return bool(_PROVIDERS_CONFIG)
-
-    secrets = _read_secrets_dict_safe()
-    if not secrets:
-        return bool(_PROVIDERS_CONFIG)
-
-    new_configs: dict[str, dict[str, Any]] = {}
-    redaction_pool: list[str] = []
-
-    def _register_keys(keys: list[str]) -> list[str]:
-        cleaned = _dedupe_preserve_order([k.strip() for k in keys if k and k.strip()])
-        redaction_pool.extend(cleaned)
-        return cleaned
-
-    # 1. Google Gemini (2+ free keys from separate Gmail accounts)
-    gemini_keys = _parse_secret_list(secrets.get("GEMINI_API_KEYS"))
-    if not gemini_keys:
-        gemini_keys = _parse_secret_list(secrets.get("GEMINI_API_KEY"))
-    gemini_keys = _register_keys(gemini_keys)
-    if gemini_keys:
-        new_configs["gemini"] = {
-            "provider_id": "gemini",
-            "display_name": "Gemini",
-            "kind": "gemini",
-            "tier": PROVIDER_BASE_TIERS["gemini"],
-            "base_url": "",
-            "api_keys": gemini_keys,
-            "curated_models": [],
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["gemini"],
-            "batch_words": PROVIDER_BATCH_LIMITS["gemini"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["gemini"][1],
-            "free_only": False,
-        }
-
-    # 2. Groq (1+ free key)
-    groq_keys = _parse_secret_list(secrets.get("GROQ_API_KEYS"))
-    if not groq_keys:
-        groq_keys = _parse_secret_list(secrets.get("GROQ_API_KEY"))
-    groq_keys = _register_keys(groq_keys)
-    if groq_keys:
-        new_configs["groq"] = {
-            "provider_id": "groq",
-            "display_name": "Groq",
-            "kind": "openai_compat",
-            "tier": PROVIDER_BASE_TIERS["groq"],
-            "base_url": "https://api.groq.com/openai/v1",
-            "api_keys": groq_keys,
-            "curated_models": [],
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["groq"],
-            "batch_words": PROVIDER_BATCH_LIMITS["groq"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["groq"][1],
-            "free_only": False,
-        }
-
-    # 3. Cloudflare Workers AI (Tier 3 overflow — protects 10,000 daily Neurons)
-    cf_account = str(secrets.get("CLOUDFLARE_ACCOUNT_ID", "") or "").strip()
-    cf_tokens = _parse_secret_list(secrets.get("CLOUDFLARE_API_TOKENS"))
-    if not cf_tokens:
-        cf_tokens = _parse_secret_list(secrets.get("CLOUDFLARE_API_TOKEN"))
-    cf_tokens = _register_keys(cf_tokens)
-    if cf_account and cf_tokens:
-        cf_override_models = _parse_secret_list(secrets.get("CLOUDFLARE_MODELS"))
-        new_configs["cloudflare"] = {
-            "provider_id": "cloudflare",
-            "display_name": "Cloudflare",
-            "kind": "cloudflare",
-            "tier": PROVIDER_BASE_TIERS["cloudflare"],
-            "base_url": f"https://api.cloudflare.com/client/v4/accounts/{cf_account}/ai/v1",
-            "account_id": cf_account,
-            "api_keys": cf_tokens,
-            "curated_models": cf_override_models or list(CLOUDFLARE_CURATED_MODELS),
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["cloudflare"],
-            "batch_words": PROVIDER_BATCH_LIMITS["cloudflare"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["cloudflare"][1],
-            "free_only": False,
-        }
-
-    # 4. Optional no-card Cohere
-    cohere_keys = _parse_secret_list(secrets.get("COHERE_API_KEYS")) or _parse_secret_list(
-        secrets.get("COHERE_API_KEY")
-    )
-    cohere_keys = _register_keys(cohere_keys)
-    if cohere_keys:
-        new_configs["cohere"] = {
-            "provider_id": "cohere",
-            "display_name": "Cohere",
-            "kind": "openai_compat",
-            "tier": PROVIDER_BASE_TIERS["cohere"],
-            "base_url": COHERE_BASE_URL,
-            "api_keys": cohere_keys,
-            "curated_models": [],
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["cohere"],
-            "batch_words": PROVIDER_BATCH_LIMITS["cohere"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["cohere"][1],
-            "free_only": False,
-        }
-
-    # 5. Optional no-card Mistral
-    mistral_keys = _parse_secret_list(secrets.get("MISTRAL_API_KEYS")) or _parse_secret_list(
-        secrets.get("MISTRAL_API_KEY")
-    )
-    mistral_keys = _register_keys(mistral_keys)
-    if mistral_keys:
-        new_configs["mistral"] = {
-            "provider_id": "mistral",
-            "display_name": "Mistral",
-            "kind": "openai_compat",
-            "tier": PROVIDER_BASE_TIERS["mistral"],
-            "base_url": MISTRAL_BASE_URL,
-            "api_keys": mistral_keys,
-            "curated_models": [],
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["mistral"],
-            "batch_words": PROVIDER_BATCH_LIMITS["mistral"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["mistral"][1],
-            "free_only": False,
-        }
-
-    # 6. Optional no-card OpenRouter (:free models ONLY)
-    openrouter_keys = _parse_secret_list(secrets.get("OPENROUTER_API_KEYS")) or _parse_secret_list(
-        secrets.get("OPENROUTER_API_KEY")
-    )
-    openrouter_keys = _register_keys(openrouter_keys)
-    if openrouter_keys:
-        new_configs["openrouter"] = {
-            "provider_id": "openrouter",
-            "display_name": "OpenRouter",
-            "kind": "openai_compat",
-            "tier": PROVIDER_BASE_TIERS["openrouter"],
-            "base_url": OPENROUTER_BASE_URL,
-            "api_keys": openrouter_keys,
-            "curated_models": [],
-            "max_tokens": DEFAULT_MAX_OUTPUT_TOKENS["openrouter"],
-            "batch_words": PROVIDER_BATCH_LIMITS["openrouter"][0],
-            "batch_blocks": PROVIDER_BATCH_LIMITS["openrouter"][1],
-            "free_only": True,
-        }
-
-    # 7. Optional CUSTOM_OPENAI_PROVIDERS JSON array
-    raw_custom = secrets.get("CUSTOM_OPENAI_PROVIDERS")
-    custom_entries = []
-    if isinstance(raw_custom, str) and raw_custom.strip():
+    def _sget(name: str, default: Any = None) -> Any:
         try:
-            parsed_custom = json.loads(raw_custom)
-            if isinstance(parsed_custom, list):
-                custom_entries = parsed_custom
-            elif isinstance(parsed_custom, dict):
-                custom_entries = [parsed_custom]
+            if name in secrets_obj:
+                return secrets_obj[name]
+            return secrets_obj.get(name, default)
         except Exception:
-            custom_entries = []
-    elif isinstance(raw_custom, list):
-        custom_entries = raw_custom
+            return default
 
-    for idx, entry in enumerate(custom_entries):
-        if not isinstance(entry, dict):
-            continue
-        raw_id = re.sub(r"[^a-z0-9_]", "_", str(entry.get("id") or f"custom_{idx + 1}").strip().lower())
-        if not raw_id or raw_id in ("gemini", "groq", "cloudflare", "cohere", "mistral", "openrouter"):
-            continue
-        base_url = str(entry.get("base_url") or "").strip().rstrip("/")
-        c_keys = _parse_secret_list(entry.get("api_keys") or entry.get("api_key"))
-        c_keys = _register_keys(c_keys)
-        if not base_url or not c_keys:
-            continue
-        c_models = _parse_secret_list(entry.get("models"))
-        new_configs[raw_id] = {
-            "provider_id": raw_id,
-            "display_name": str(entry.get("name") or raw_id.title()).strip(),
-            "kind": "openai_compat",
-            "tier": int(entry.get("tier") or 2),
-            "base_url": base_url,
-            "api_keys": c_keys,
-            "curated_models": c_models,
-            "max_tokens": int(entry.get("max_tokens") or 4096),
-            "batch_words": int(entry.get("batch_words") or 800),
-            "batch_blocks": int(entry.get("batch_blocks") or 35),
-            "free_only": bool(entry.get("free_only", False)),
-        }
+    gemini_keys = _parse_key_list(_sget("GEMINI_API_KEYS"))
+    if not gemini_keys:
+        gemini_keys = _parse_key_list(_sget("GEMINI_API_KEY"))
 
-    # Optional Gemini secret overrides
-    bulk_override = _normalize_model_name(str(secrets.get("ACTIVE_MODEL", "") or ""))
-    admin_override = _normalize_model_name(str(secrets.get("ADMIN_ACTIVE_MODEL", "") or ""))
+    groq_keys = _parse_key_list(_sget("GROQ_API_KEYS"))
+    if not groq_keys:
+        groq_keys = _parse_key_list(_sget("GROQ_API_KEY"))
 
-    redaction_pool = sorted(set(redaction_pool), key=len, reverse=True)
-    with _CONFIG_LOCK:
-        _PROVIDERS_CONFIG = new_configs
-        _SECRET_VALUES_FOR_REDACTION = redaction_pool
-        _ADMIN_SECRET_OVERRIDES = {"bulk": bulk_override, "admin": admin_override}
-        for pid in new_configs:
-            _ENABLED_PROVIDERS.setdefault(pid, True)
-        _REGISTRY_INITIALIZED = True
+    cf_ids = _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_ID"))
+    if not cf_ids:
+        cf_ids = _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_IDS"))
+    cf_tokens = _parse_key_list(_sget("CLOUDFLARE_API_TOKEN"))
+    if not cf_tokens:
+        cf_tokens = _parse_key_list(_sget("CLOUDFLARE_API_TOKENS"))
 
-    return bool(new_configs)
+    cf_accounts = []
+    if cf_ids and cf_tokens:
+        if len(cf_ids) == len(cf_tokens):
+            for aid, tok in zip(cf_ids, cf_tokens):
+                cf_accounts.append({"account_id": aid, "api_token": tok})
+        else:
+            for tok in cf_tokens:
+                cf_accounts.append({"account_id": cf_ids[0], "api_token": tok})
+
+    cohere_keys = _parse_key_list(_sget("COHERE_API_KEYS")) or _parse_key_list(_sget("COHERE_API_KEY"))
+    mistral_keys = _parse_key_list(_sget("MISTRAL_API_KEYS")) or _parse_key_list(_sget("MISTRAL_API_KEY"))
+    openrouter_keys = _parse_key_list(_sget("OPENROUTER_API_KEYS")) or _parse_key_list(_sget("OPENROUTER_API_KEY"))
+
+    custom_providers: dict[str, dict[str, Any]] = {}
+    raw_custom = _sget("CUSTOM_OPENAI_PROVIDERS")
+    if raw_custom:
+        parsed_custom = None
+        if isinstance(raw_custom, str):
+            try:
+                parsed_custom = json.loads(raw_custom)
+            except Exception:
+                parsed_custom = None
+        elif isinstance(raw_custom, (list, dict)):
+            parsed_custom = raw_custom
+
+        entries = []
+        if isinstance(parsed_custom, list):
+            entries = [e for e in parsed_custom if isinstance(e, dict)]
+        elif isinstance(parsed_custom, dict):
+            if "base_url" in parsed_custom:
+                entries = [parsed_custom]
+            else:
+                for k, v in parsed_custom.items():
+                    if isinstance(v, dict):
+                        e_copy = dict(v)
+                        e_copy.setdefault("id", k)
+                        entries.append(e_copy)
+
+        for idx, entry in enumerate(entries):
+            pid = re.sub(r"[^a-z0-9_]+", "_", str(entry.get("id") or f"custom_{idx + 1}").strip().lower()).strip("_")
+            base_url = str(entry.get("base_url") or "").strip().rstrip("/")
+            c_keys = _parse_key_list(entry.get("api_keys") or entry.get("api_key"))
+            c_models = _parse_key_list(entry.get("models") or entry.get("model"))
+            if not pid or not base_url or not c_keys:
+                continue
+            if pid in ("github", "github_models", "cerebras"):
+                continue
+            custom_providers[pid] = {
+                "id": pid,
+                "label": str(entry.get("label") or pid.title()).strip(),
+                "base_url": base_url,
+                "keys": c_keys,
+                "models": c_models,
+                "max_tokens": int(entry.get("max_tokens") or 4096),
+            }
+
+    gemini_active_model = _normalize_gemini_model_name(str(_sget("ACTIVE_MODEL", "") or ""))
+    gemini_admin_model = _normalize_gemini_model_name(str(_sget("ADMIN_ACTIVE_MODEL", "") or ""))
+
+    with _REGISTRY_LOCK:
+        _SECRETS_SNAPSHOT.update({
+            "initialized": True,
+            "gemini_keys": gemini_keys,
+            "gemini_active_model": gemini_active_model,
+            "gemini_admin_model": gemini_admin_model,
+            "groq_keys": groq_keys,
+            "cloudflare_accounts": cf_accounts,
+            "cohere_keys": cohere_keys,
+            "mistral_keys": mistral_keys,
+            "openrouter_keys": openrouter_keys,
+            "custom_providers": custom_providers,
+        })
+        return dict(_SECRETS_SNAPSHOT)
 
 
-def _ensure_snapshot():
-    with _CONFIG_LOCK:
-        initialized = _REGISTRY_INITIALIZED
-    if not initialized:
-        refresh_provider_registry_from_secrets(only_if_empty=True)
+def _ensure_snapshot() -> dict[str, Any]:
+    with _REGISTRY_LOCK:
+        if _SECRETS_SNAPSHOT.get("initialized"):
+            return dict(_SECRETS_SNAPSHOT)
+    return refresh_provider_registry_from_secrets()
 
 
 def get_gemini_api_keys() -> list[str]:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        cfg = _PROVIDERS_CONFIG.get("gemini")
-        return list(cfg["api_keys"]) if cfg else []
+    snap = _ensure_snapshot()
+    return list(snap.get("gemini_keys") or [])
 
 
-def get_configured_provider_ids() -> list[str]:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        return list(_PROVIDERS_CONFIG.keys())
-
-
-def get_configured_providers() -> list[dict[str, Any]]:
-    """Returns provider metadata snapshots WITHOUT raw API keys."""
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
+def _get_provider_credentials(provider_id: str) -> list[dict[str, str]]:
+    """Returns normalized credential records for a provider without exposing raw keys in logs."""
+    snap = _ensure_snapshot()
+    pid = str(provider_id or "").strip().lower()
+    if pid == PROVIDER_GEMINI:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (snap.get("gemini_keys") or [])]
+    if pid == PROVIDER_GROQ:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (snap.get("groq_keys") or [])]
+    if pid == PROVIDER_CLOUDFLARE:
         out = []
-        for pid, cfg in _PROVIDERS_CONFIG.items():
-            out.append({
-                "provider_id": pid,
-                "display_name": cfg["display_name"],
-                "kind": cfg["kind"],
-                "tier": cfg["tier"],
-                "keys_count": len(cfg["api_keys"]),
-                "enabled": _ENABLED_PROVIDERS.get(pid, True),
-                "batch_words": cfg["batch_words"],
-                "batch_blocks": cfg["batch_blocks"],
-            })
+        for acc in snap.get("cloudflare_accounts") or []:
+            aid = acc.get("account_id", "")
+            tok = acc.get("api_token", "")
+            if aid and tok:
+                out.append({
+                    "account_id": aid,
+                    "api_key": tok,
+                    "key_fp": _fingerprint_key(f"{aid}:{tok}"),
+                })
         return out
+    if pid == PROVIDER_COHERE:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (snap.get("cohere_keys") or [])]
+    if pid == PROVIDER_MISTRAL:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (snap.get("mistral_keys") or [])]
+    if pid == PROVIDER_OPENROUTER:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (snap.get("openrouter_keys") or [])]
+    custom = (snap.get("custom_providers") or {}).get(pid)
+    if custom:
+        return [{"api_key": k, "key_fp": _fingerprint_key(k)} for k in (custom.get("keys") or [])]
+    return []
 
 
-def get_provider_keys_count(provider_id: str) -> int:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        cfg = _PROVIDERS_CONFIG.get(provider_id)
-        return len(cfg["api_keys"]) if cfg else 0
+def get_configured_providers(include_disabled: bool = False) -> list[str]:
+    snap = _ensure_snapshot()
+    found = []
+    if snap.get("gemini_keys") and GENAI_AVAILABLE:
+        found.append(PROVIDER_GEMINI)
+    if snap.get("groq_keys"):
+        found.append(PROVIDER_GROQ)
+    if snap.get("cloudflare_accounts"):
+        found.append(PROVIDER_CLOUDFLARE)
+    if snap.get("cohere_keys"):
+        found.append(PROVIDER_COHERE)
+    if snap.get("mistral_keys"):
+        found.append(PROVIDER_MISTRAL)
+    if snap.get("openrouter_keys"):
+        found.append(PROVIDER_OPENROUTER)
+    for pid in sorted((snap.get("custom_providers") or {}).keys()):
+        found.append(pid)
 
-
-def get_total_active_key_count() -> int:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        total = 0
-        for pid, cfg in _PROVIDERS_CONFIG.items():
-            if not _ENABLED_PROVIDERS.get(pid, True):
-                continue
-            total += len(cfg["api_keys"])
-        return total
+    if include_disabled:
+        return found
+    with _RUNTIME_CONFIG_LOCK:
+        disabled = set(_DISABLED_PROVIDERS)
+    return [p for p in found if p not in disabled]
 
 
 def has_any_active_ai_provider() -> bool:
-    """True when at least one enabled provider has at least one non-invalidated key."""
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        active_configs = [
-            (pid, list(cfg["api_keys"]))
-            for pid, cfg in _PROVIDERS_CONFIG.items()
-            if _ENABLED_PROVIDERS.get(pid, True) and cfg["api_keys"]
-        ]
-    if not active_configs:
+    """True if at least one configured & enabled provider has a non-invalid key."""
+    providers = get_configured_providers(include_disabled=False)
+    if not providers:
         return False
-    with _BUCKET_LOCK:
-        for pid, keys in active_configs:
-            if pid == "gemini" and not GENAI_AVAILABLE:
-                continue
-            for k in keys:
-                if (pid, _key_fingerprint(k)) not in _AUTH_INVALID_KEYS:
-                    return True
+    for pid in providers:
+        creds = _get_provider_credentials(pid)
+        for cred in creds:
+            if not _is_key_auth_invalid(pid, cred["key_fp"]):
+                return True
     return False
 
 
 # ==========================================
-# 6. RUNTIME ROUTING CONTROLS
+# 4. RUNTIME ROUTING CONTROLS
 # ==========================================
 def get_routing_strategy() -> str:
-    with _CONFIG_LOCK:
+    with _RUNTIME_CONFIG_LOCK:
         return _ROUTING_STRATEGY
 
 
 def set_routing_strategy(strategy: str) -> str:
-    global _ROUTING_STRATEGY
-    norm = str(strategy or "two_brain").strip().lower()
-    if norm not in VALID_ROUTING_STRATEGIES:
-        norm = "two_brain"
-    with _CONFIG_LOCK:
-        _ROUTING_STRATEGY = norm
-    return norm
+    clean = str(strategy or "two_brain").strip().lower()
+    if clean not in VALID_ROUTING_STRATEGIES:
+        clean = "two_brain"
+    with _RUNTIME_CONFIG_LOCK:
+        global _ROUTING_STRATEGY
+        _ROUTING_STRATEGY = clean
+        return _ROUTING_STRATEGY
 
 
-def get_provider_enabled_map() -> dict[str, bool]:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        return {pid: _ENABLED_PROVIDERS.get(pid, True) for pid in _PROVIDERS_CONFIG}
+def get_disabled_providers() -> set[str]:
+    with _RUNTIME_CONFIG_LOCK:
+        return set(_DISABLED_PROVIDERS)
 
 
-def set_provider_enabled(provider_id: str, enabled: bool):
-    with _CONFIG_LOCK:
-        if provider_id in _PROVIDERS_CONFIG:
-            _ENABLED_PROVIDERS[provider_id] = bool(enabled)
+def set_provider_enabled(provider_id: str, enabled: bool) -> None:
+    pid = str(provider_id or "").strip().lower()
+    if not pid:
+        return
+    with _RUNTIME_CONFIG_LOCK:
+        if enabled:
+            _DISABLED_PROVIDERS.discard(pid)
+        else:
+            _DISABLED_PROVIDERS.add(pid)
 
 
-def _get_provider_order(task_role: str = "pass1", pinned_provider: str | None = None) -> list[str]:
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        configured = [pid for pid, cfg in _PROVIDERS_CONFIG.items() if cfg["api_keys"]]
-        enabled_map = dict(_ENABLED_PROVIDERS)
-        strategy = _ROUTING_STRATEGY
-
-    if pinned_provider and str(pinned_provider).strip().lower() not in ("", "auto"):
-        p_id = str(pinned_provider).strip().lower()
-        return [p_id] if (p_id in configured and enabled_map.get(p_id, True)) else []
-
-    active = [pid for pid in configured if enabled_map.get(pid, True)]
-    if not active:
+def _get_provider_order_for_role(role: str, pinned_provider: str = "") -> list[str]:
+    configured = get_configured_providers(include_disabled=False)
+    if not configured:
         return []
 
-    optional_pids = [pid for pid in active if pid not in ("gemini", "groq", "cloudflare")]
-    role = str(task_role or "pass1").strip().lower()
+    pin = str(pinned_provider or "").strip().lower()
+    if pin and pin != "auto":
+        return [pin] if pin in configured else []
+
+    strategy = get_routing_strategy()
+    optional_tail = [
+        p for p in configured
+        if p not in (PROVIDER_GEMINI, PROVIDER_GROQ, PROVIDER_CLOUDFLARE)
+    ]
 
     if strategy == "gemini_first":
-        preferred = ["gemini", "groq"] + optional_pids + ["cloudflare"]
+        pref = [PROVIDER_GEMINI, PROVIDER_GROQ, PROVIDER_CLOUDFLARE] + optional_tail
     elif strategy == "groq_first":
-        preferred = ["groq", "gemini"] + optional_pids + ["cloudflare"]
+        pref = [PROVIDER_GROQ, PROVIDER_CLOUDFLARE, PROVIDER_GEMINI] + optional_tail
     else:
-        # Default: Two-Brain Adversarial Studio (Cloudflare stays Tier-3 overflow to protect 10K daily Neurons)
-        if role in ("pass1", "brief"):
-            preferred = ["groq", "gemini"] + optional_pids + ["cloudflare"]
-        elif role in ("pass2", "reviewer", "admin"):
-            preferred = ["gemini", "cloudflare", "groq"] + optional_pids
-        elif role == "repair":
-            preferred = ["gemini", "groq"] + optional_pids + ["cloudflare"]
+        # Two-Brain Adversarial (default)
+        r = str(role or "pass1").strip().lower()
+        if r in ("pass1", "brief"):
+            pref = [PROVIDER_GROQ, PROVIDER_GEMINI, PROVIDER_CLOUDFLARE] + optional_tail
         else:
-            preferred = ["gemini", "groq"] + optional_pids + ["cloudflare"]
+            # pass2, review, admin, deep_polish
+            pref = [PROVIDER_GEMINI, PROVIDER_CLOUDFLARE, PROVIDER_GROQ] + optional_tail
 
-    ordered = [pid for pid in preferred if pid in active]
-    for pid in active:
-        if pid not in ordered:
-            ordered.append(pid)
-    return ordered
-
-
-def get_provider_batch_limits(task_role: str = "pass1", pinned_provider: str | None = None) -> tuple[int, int]:
-    """
-    Returns (max_words, max_blocks) matching the primary healthy provider for this role.
-    - Groq-led batches stay <= 750 words / 35 blocks (fits 8K TPM cleanly).
-    - Gemini/Cloudflare-led batches pack up to 1,500 words / 45 blocks.
-    """
-    ordered = _get_provider_order(task_role=task_role, pinned_provider=pinned_provider)
-    for pid in ordered:
-        with _CONFIG_LOCK:
-            cfg = _PROVIDERS_CONFIG.get(pid)
-        if not cfg:
-            continue
-        if _provider_has_healthy_bucket_quick(pid, cfg["api_keys"]):
-            return int(cfg["batch_words"]), int(cfg["batch_blocks"])
-    return PROVIDER_BATCH_LIMITS["groq"]
-
-
-def get_recommended_worker_count(max_cap: int = 4) -> int:
-    """Calculates safe parallel article worker count based on healthy provider keys/buckets."""
-    _ensure_snapshot()
-    total_slots = 0
-    with _CONFIG_LOCK:
-        active_cfgs = [
-            cfg for pid, cfg in _PROVIDERS_CONFIG.items()
-            if _ENABLED_PROVIDERS.get(pid, True) and cfg["api_keys"]
-        ]
-    for cfg in active_cfgs:
-        pid = cfg["provider_id"]
-        if pid == "gemini":
-            total_slots += len(cfg["api_keys"])
-        elif pid == "groq":
-            # Groq allows concurrent calls across DIFFERENT models on the same key
-            total_slots += max(1, min(len(cfg["api_keys"]) * 2, 3))
-        elif pid == "cloudflare":
-            total_slots += 1
-        else:
-            total_slots += len(cfg["api_keys"])
-    return max(1, min(total_slots, max_cap))
+    return [p for p in pref if p in configured]
 
 
 # ==========================================
-# 7. LIVE MODEL DISCOVERY & ARABIC QUALITY SCORING
+# 5. PER-BUCKET STATE MACHINE & TELEMETRY
+# ==========================================
+def _ensure_bucket_state_locked(bucket_key: tuple[str, str, str]) -> dict[str, Any]:
+    st_obj = _BUCKET_STATES.get(bucket_key)
+    if st_obj is None:
+        st_obj = {
+            "state": STATE_READY,
+            "cooldown_until": 0.0,
+            "in_flight": False,
+            "consecutive_429": 0,
+            "consecutive_schema_failures": 0,
+            "last_error": "",
+            "last_remaining_req": None,
+            "last_remaining_tok": None,
+        }
+        _BUCKET_STATES[bucket_key] = st_obj
+    return st_obj
+
+
+def _ensure_provider_telemetry_locked(provider_id: str) -> dict[str, Any]:
+    rec = _PROVIDER_TELEMETRY.get(provider_id)
+    if rec is None:
+        rec = {
+            "success": 0,
+            "failed": 0,
+            "rpm_429": 0,
+            "rpd_exhausted": 0,
+            "truncation_splits": 0,
+            "purity_rejects": 0,
+            "total_latency_s": 0.0,
+            "last_error": "",
+        }
+        _PROVIDER_TELEMETRY[provider_id] = rec
+    return rec
+
+
+def _ensure_model_telemetry_locked(provider_id: str, model_name: str) -> dict[str, Any]:
+    key = (provider_id, model_name)
+    rec = _MODEL_TELEMETRY.get(key)
+    if rec is None:
+        rec = {
+            "success": 0,
+            "failed": 0,
+            "rpm_429": 0,
+            "rpd_exhausted": 0,
+            "truncation_splits": 0,
+            "total_latency_s": 0.0,
+        }
+        _MODEL_TELEMETRY[key] = rec
+    return rec
+
+
+def _is_key_auth_invalid(provider_id: str, key_fp: str) -> bool:
+    with _STATE_LOCK:
+        for (pid, kfp, _), b_st in _BUCKET_STATES.items():
+            if pid == provider_id and kfp == key_fp and b_st.get("state") == STATE_AUTH_INVALID:
+                return True
+    return False
+
+
+def _refresh_bucket_expiry_locked(b_st: dict[str, Any], now: float) -> str:
+    state = b_st.get("state", STATE_READY)
+    if state in (STATE_RPM_COOLDOWN, STATE_RPD_EXHAUSTED, STATE_MODEL_QUARANTINED):
+        if now >= float(b_st.get("cooldown_until", 0.0) or 0.0):
+            b_st["state"] = STATE_READY
+            b_st["cooldown_until"] = 0.0
+            if state == STATE_RPD_EXHAUSTED:
+                b_st["consecutive_429"] = 0
+            if state == STATE_MODEL_QUARANTINED:
+                b_st["consecutive_schema_failures"] = 0
+            return STATE_READY
+    return state
+
+
+def _mark_key_auth_invalid(provider_id: str, key_fp: str, err_msg: str) -> None:
+    with _STATE_LOCK:
+        marked = False
+        for (pid, kfp, _), b_st in _BUCKET_STATES.items():
+            if pid == provider_id and kfp == key_fp:
+                b_st["state"] = STATE_AUTH_INVALID
+                b_st["cooldown_until"] = 0.0
+                b_st["last_error"] = err_msg[:300]
+                marked = True
+        if not marked:
+            b_st = _ensure_bucket_state_locked((provider_id, key_fp, "*"))
+            b_st["state"] = STATE_AUTH_INVALID
+            b_st["last_error"] = err_msg[:300]
+        pt = _ensure_provider_telemetry_locked(provider_id)
+        pt["failed"] += 1
+        pt["last_error"] = err_msg[:300]
+
+
+def _mark_model_quarantined_all_keys(provider_id: str, model_name: str, err_msg: str) -> None:
+    until = time.time() + MODEL_QUARANTINE_SECONDS
+    with _STATE_LOCK:
+        creds = _get_provider_credentials(provider_id)
+        if creds:
+            for c in creds:
+                b_st = _ensure_bucket_state_locked((provider_id, c["key_fp"], model_name))
+                if b_st.get("state") != STATE_AUTH_INVALID:
+                    b_st["state"] = STATE_MODEL_QUARANTINED
+                    b_st["cooldown_until"] = until
+                    b_st["last_error"] = err_msg[:300]
+        else:
+            b_st = _ensure_bucket_state_locked((provider_id, "*", model_name))
+            b_st["state"] = STATE_MODEL_QUARANTINED
+            b_st["cooldown_until"] = until
+            b_st["last_error"] = err_msg[:300]
+
+
+def _seconds_until_next_utc_midnight() -> int:
+    now_utc = datetime.now(timezone.utc)
+    next_mid = datetime(now_utc.year, now_utc.month, now_utc.day, tzinfo=timezone.utc)
+    rem = int(86400 - (now_utc - next_mid).total_seconds())
+    return max(300, min(rem, 21600))
+
+
+def _record_bucket_cooldown(
+    bucket_key: tuple[str, str, str],
+    is_rpd: bool,
+    cooldown_seconds: float,
+    err_msg: str,
+    count_as_429: bool = True,
+) -> None:
+    pid, _, model_name = bucket_key
+    now = time.time()
+    with _STATE_LOCK:
+        b_st = _ensure_bucket_state_locked(bucket_key)
+        pt = _ensure_provider_telemetry_locked(pid)
+        mt = _ensure_model_telemetry_locked(pid, model_name)
+
+        if count_as_429:
+            b_st["consecutive_429"] = int(b_st.get("consecutive_429", 0)) + 1
+
+        escalated_rpd = is_rpd or (int(b_st.get("consecutive_429", 0)) >= MAX_CONSECUTIVE_429_BEFORE_RPD)
+        if escalated_rpd:
+            dur = max(float(cooldown_seconds or 0), float(DEFAULT_RPD_COOLDOWN_SECONDS))
+            if pid == PROVIDER_CLOUDFLARE:
+                dur = float(_seconds_until_next_utc_midnight())
+            b_st["state"] = STATE_RPD_EXHAUSTED
+            b_st["cooldown_until"] = now + dur
+            pt["rpd_exhausted"] += 1
+            mt["rpd_exhausted"] += 1
+        else:
+            dur = max(float(cooldown_seconds or DEFAULT_RPM_COOLDOWN_SECONDS), 5.0)
+            b_st["state"] = STATE_RPM_COOLDOWN
+            b_st["cooldown_until"] = now + dur
+            if count_as_429:
+                pt["rpm_429"] += 1
+                mt["rpm_429"] += 1
+
+        b_st["last_error"] = err_msg[:300]
+        if err_msg:
+            pt["last_error"] = err_msg[:300]
+
+
+def _record_bucket_success(bucket_key: tuple[str, str, str], latency_s: float) -> None:
+    pid, _, model_name = bucket_key
+    with _STATE_LOCK:
+        b_st = _ensure_bucket_state_locked(bucket_key)
+        b_st["consecutive_429"] = 0
+        b_st["consecutive_schema_failures"] = 0
+        pt = _ensure_provider_telemetry_locked(pid)
+        mt = _ensure_model_telemetry_locked(pid, model_name)
+        pt["success"] += 1
+        pt["total_latency_s"] += max(0.0, float(latency_s))
+        mt["success"] += 1
+        mt["total_latency_s"] += max(0.0, float(latency_s))
+
+
+def _record_bucket_schema_failure(bucket_key: tuple[str, str, str], err_msg: str) -> None:
+    """Does NOT quarantine on a single malformed JSON; quarantines only after 3 consecutive failures."""
+    pid, _, model_name = bucket_key
+    with _STATE_LOCK:
+        b_st = _ensure_bucket_state_locked(bucket_key)
+        b_st["consecutive_schema_failures"] = int(b_st.get("consecutive_schema_failures", 0)) + 1
+        b_st["last_error"] = err_msg[:300]
+        pt = _ensure_provider_telemetry_locked(pid)
+        mt = _ensure_model_telemetry_locked(pid, model_name)
+        pt["failed"] += 1
+        pt["last_error"] = err_msg[:300]
+        mt["failed"] += 1
+        if b_st["consecutive_schema_failures"] >= MAX_CONSECUTIVE_SCHEMA_FAILURES:
+            b_st["state"] = STATE_MODEL_QUARANTINED
+            b_st["cooldown_until"] = time.time() + MODEL_QUARANTINE_SECONDS
+
+
+def _record_truncation_split(provider_id: str, model_name: str) -> None:
+    with _STATE_LOCK:
+        pt = _ensure_provider_telemetry_locked(provider_id)
+        mt = _ensure_model_telemetry_locked(provider_id, model_name)
+        pt["truncation_splits"] += 1
+        mt["truncation_splits"] += 1
+
+
+def _record_purity_reject(provider_id: str, err_msg: str) -> None:
+    with _STATE_LOCK:
+        pt = _ensure_provider_telemetry_locked(provider_id)
+        pt["purity_rejects"] += 1
+        pt["failed"] += 1
+        pt["last_error"] = err_msg[:300]
+
+
+def reset_provider_cooldowns(refresh_discovery: bool = True) -> None:
+    """Clears all RPM/RPD/Quarantine states (preserves nothing stale) and refreshes secrets & discovery."""
+    refresh_provider_registry_from_secrets()
+    with _STATE_LOCK:
+        for b_st in _BUCKET_STATES.values():
+            b_st["state"] = STATE_READY
+            b_st["cooldown_until"] = 0.0
+            b_st["consecutive_429"] = 0
+            b_st["consecutive_schema_failures"] = 0
+            b_st["last_error"] = ""
+    if refresh_discovery:
+        with _DISCOVERY_LOCK:
+            _DISCOVERY_CACHE.clear()
+        for pid in get_configured_providers(include_disabled=True):
+            try:
+                discover_provider_models(pid, is_admin=False, force_refresh=True)
+                if pid == PROVIDER_GEMINI:
+                    discover_provider_models(pid, is_admin=True, force_refresh=True)
+            except Exception:
+                continue
+
+
+def get_shortest_cooldown_seconds(provider_filter: Optional[list[str]] = None) -> int:
+    now = time.time()
+    allowed = set(provider_filter) if provider_filter else set(get_configured_providers(include_disabled=False))
+    shortest = None
+    with _STATE_LOCK:
+        for (pid, _, _), b_st in _BUCKET_STATES.items():
+            if allowed and pid not in allowed:
+                continue
+            state = _refresh_bucket_expiry_locked(b_st, now)
+            if state == STATE_READY:
+                return 0
+            if state in (STATE_RPM_COOLDOWN, STATE_RPD_EXHAUSTED, STATE_MODEL_QUARANTINED):
+                rem = max(1, int(float(b_st.get("cooldown_until", 0.0)) - now))
+                if shortest is None or rem < shortest:
+                    shortest = rem
+    return int(shortest or 0)
+
+
+# ==========================================
+# 6. LIVE MODEL DISCOVERY & RANKING
 # ==========================================
 def _parse_gemini_version(name: str) -> tuple[int, int]:
-    match = _GEMINI_VERSION_RE.search((name or "").lower())
-    if not match:
+    m = _GEMINI_VERSION_RE.search((name or "").lower())
+    if not m:
         return (0, 0)
-    major = int(match.group(1))
-    minor = int(match.group(2)) if match.group(2) is not None else 0
+    major = int(m.group(1))
+    minor = int(m.group(2)) if m.group(2) is not None else 0
     return (major, minor)
 
 
-def _is_gemini_eligible(name: str, is_admin: bool = False) -> bool:
+def _is_gemini_legacy_or_excluded(name: str) -> bool:
     low = (name or "").lower().strip()
     if not low.startswith("gemini-"):
-        return False
+        return True
     if any(tag in low for tag in GEMINI_EXCLUDED_TAGS):
-        return False
+        return True
     if _GEMINI_LEGACY_VERSION_RE.search(low):
-        return False
+        return True
     major, minor = _parse_gemini_version(low)
     if major > 0 and (major, minor) < (2, 5):
+        return True
+    return False
+
+
+def _is_gemini_eligible(name: str, is_admin: bool = False) -> bool:
+    if _is_gemini_legacy_or_excluded(name):
         return False
-    if "neon" in low or "carbon" in low or "ultra" in low:
+    low = name.lower()
+    if any(t in low for t in ("neon", "carbon", "ultra")):
         return False
     if is_admin:
         return ("pro" in low) or ("flash" in low) or ("hydrogen" in low)
@@ -926,11 +926,11 @@ def _is_gemini_eligible(name: str, is_admin: bool = False) -> bool:
     return ("flash" in low) or ("hydrogen" in low)
 
 
-def _rank_gemini_models(models: list[str], is_admin: bool = False) -> list[str]:
-    unique = list(dict.fromkeys(models))
+def _rank_gemini_models(discovered: list[str], is_admin: bool = False) -> list[str]:
+    unique = list(dict.fromkeys(discovered))
 
-    def _sort_key(name: str):
-        low = name.lower()
+    def _sort_key(model_name: str):
+        low = model_name.lower()
         major, minor = _parse_gemini_version(low)
         is_dated = 1 if _DATED_VARIANT_RE.search(low) else 0
         if is_admin and "pro" in low:
@@ -946,177 +946,101 @@ def _rank_gemini_models(models: list[str], is_admin: bool = False) -> list[str]:
     return sorted(unique, key=_sort_key, reverse=True)
 
 
-def _extract_param_size_b(model_id: str) -> float | None:
-    low = (model_id or "").lower()
-    matches = _PARAM_SIZE_RE.findall(low)
-    if not matches:
-        return None
-    try:
-        vals = [float(m) for m in matches]
-        return max(vals) if vals else None
-    except ValueError:
-        return None
-
-
 def _is_groq_eligible(model_id: str) -> bool:
     low = (model_id or "").lower().strip()
     if not low:
         return False
     if any(tag in low for tag in GROQ_EXCLUDED_TAGS):
         return False
-    # Exclude pure compound agent routers or tiny <14B models
-    if low.startswith("groq/compound"):
-        return False
-    size_b = _extract_param_size_b(low)
-    if size_b is not None and size_b < 14.0:
-        return False
-    # Known tiny families without explicit "b" suffix
-    if any(tok in low for tok in ("gemma-7b", "gemma2-9b", "allam", "llama3-8b")):
+    if _TINY_MODEL_SIZE_RE.search(low):
         return False
     return True
 
 
-def _rank_groq_models(models: list[str]) -> list[str]:
-    unique = list(dict.fromkeys(models))
+def _rank_groq_models(discovered: list[str]) -> list[str]:
+    unique = list(dict.fromkeys(discovered))
 
-    def _sort_key(name: str):
-        low = name.lower()
-        is_preview = 1 if "preview" in low else 0
-        if "gpt-oss-120b" in low:
-            tier = 6
-        elif "qwen" in low and "32b" in low:
-            tier = 6
-        elif "qwen" in low:
-            tier = 5
+    def _score(model_id: str):
+        low = model_id.lower()
+        if "qwen" in low and ("32b" in low or "72b" in low or "qwen3" in low):
+            tier = 95
+        elif "gpt-oss-120b" in low:
+            tier = 92
         elif "llama-3.3-70b" in low:
-            tier = 5
+            tier = 90
         elif "llama-4-maverick" in low:
-            tier = 4
+            tier = 86
         elif "llama-4-scout" in low:
-            tier = 4
-        elif "gpt-oss-20b" in low:
-            tier = 3
+            tier = 82
         elif "kimi-k2" in low:
-            tier = 3
-        elif "70b" in low:
-            tier = 3
+            tier = 80
+        elif "qwen" in low:
+            tier = 78
+        elif "70b" in low or "120b" in low:
+            tier = 74
+        elif "gpt-oss-20b" in low:
+            tier = 70
+        elif "32b" in low or "24b" in low or "27b" in low:
+            tier = 65
         else:
-            size_b = _extract_param_size_b(low) or 0.0
-            tier = 2 if size_b >= 20.0 else 1
-        return (tier, -is_preview, low)
-
-    return sorted(unique, key=_sort_key, reverse=True)
-
-
-def _is_openai_compat_eligible(model_id: str, free_only: bool = False) -> bool:
-    low = (model_id or "").lower().strip()
-    if not low:
-        return False
-    if free_only and not low.endswith(":free"):
-        return False
-    if any(tag in low for tag in OPENAI_EXCLUDED_TAGS):
-        return False
-    size_b = _extract_param_size_b(low)
-    if size_b is not None and size_b < 14.0:
-        return False
-    return True
-
-
-def _rank_openai_compat_models(models: list[str]) -> list[str]:
-    unique = list(dict.fromkeys(models))
-
-    def _sort_key(name: str):
-        low = name.lower()
-        if "command-a" in low or "mistral-large" in low:
-            tier = 6
-        elif "llama-3.3-70b" in low or "qwen" in low:
-            tier = 5
-        elif "mistral-small-3" in low or "command-r-plus" in low or "gemma-4" in low or "gemma-3-27b" in low:
-            tier = 4
-        elif "mistral-small" in low or "command-r" in low or "70b" in low:
-            tier = 3
-        else:
-            size_b = _extract_param_size_b(low) or 0.0
-            tier = 2 if size_b >= 20.0 else 1
+            tier = 50
         return (tier, low)
 
-    return sorted(unique, key=_sort_key, reverse=True)
+    return sorted(unique, key=_score, reverse=True)
 
 
-def _make_gemini_client(api_key: str):
-    if not GENAI_AVAILABLE or genai is None:
-        raise ProviderError("google-genai SDK is not installed.")
-    try:
-        return genai.Client(
-            api_key=api_key,
-            http_options=genai_types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
-        )
-    except Exception:
-        return genai.Client(api_key=api_key)
+def _rank_openrouter_free_models(discovered: list[str]) -> list[str]:
+    unique = [m for m in dict.fromkeys(discovered) if str(m).endswith(":free")]
+
+    def _score(model_id: str):
+        low = model_id.lower()
+        if any(t in low for t in ("vision", "vl", "embed", "guard", "audio", "whisper")):
+            return (-1, low)
+        if "qwen3" in low or "qwen-2.5-72b" in low:
+            tier = 90
+        elif "llama-3.3-70b" in low:
+            tier = 88
+        elif "mistral-small-3" in low or "mistral-large" in low:
+            tier = 84
+        elif "gemma-4" in low or "gemma-3-27b" in low:
+            tier = 80
+        elif "deepseek" in low and "r1" not in low:
+            tier = 75
+        else:
+            tier = 50
+        return (tier, low)
+
+    filtered = [m for m in unique if _score(m)[0] >= 0]
+    return sorted(filtered, key=_score, reverse=True)
 
 
-def _fallback_models_for_provider(provider_id: str, is_admin: bool = False) -> list[str]:
-    if provider_id == "gemini":
-        return list(GEMINI_ADMIN_FALLBACK_MODELS if is_admin else GEMINI_FALLBACK_MODELS)
-    if provider_id == "groq":
-        return list(GROQ_FALLBACK_MODELS)
-    if provider_id == "cloudflare":
-        with _CONFIG_LOCK:
-            cfg = _PROVIDERS_CONFIG.get("cloudflare")
-            return list(cfg["curated_models"]) if cfg and cfg.get("curated_models") else list(CLOUDFLARE_CURATED_MODELS)
-    if provider_id == "cohere":
-        return list(COHERE_FALLBACK_MODELS)
-    if provider_id == "mistral":
-        return list(MISTRAL_FALLBACK_MODELS)
-    if provider_id == "openrouter":
-        return list(OPENROUTER_FALLBACK_MODELS)
-    with _CONFIG_LOCK:
-        cfg = _PROVIDERS_CONFIG.get(provider_id)
-        return list(cfg["curated_models"]) if cfg and cfg.get("curated_models") else []
-
-
-def _discover_models_for_key(
-    provider_id: str,
-    api_key: str,
-    cfg: dict[str, Any],
-    is_admin: bool = False,
-    force_refresh: bool = False,
-) -> list[str]:
-    """
-    Per-key live model discovery with timestamped cache.
-    NEVER caches failed or empty discoveries.
-    """
-    k_fp = _key_fingerprint(api_key)
-    cache_key = (provider_id, k_fp, bool(is_admin))
-
-    # Curated Cloudflare / custom providers with fixed model list skip /models call
-    if cfg["kind"] == "cloudflare":
-        models = list(cfg.get("curated_models") or CLOUDFLARE_CURATED_MODELS)
-        return models
-    if cfg["kind"] == "openai_compat" and provider_id not in ("groq", "cohere", "mistral", "openrouter"):
-        if cfg.get("curated_models"):
-            return list(cfg["curated_models"])
+def _discover_gemini_live(is_admin: bool = False, force_refresh: bool = False) -> list[str]:
+    snap = _ensure_snapshot()
+    cache_key = f"gemini:{'admin' if is_admin else 'bulk'}"
+    secret_override = snap.get("gemini_admin_model" if is_admin else "gemini_active_model", "")
+    fallbacks = list(GEMINI_FALLBACK_ADMIN if is_admin else GEMINI_FALLBACK_BULK)
 
     if not force_refresh:
         with _DISCOVERY_LOCK:
             cached = _DISCOVERY_CACHE.get(cache_key)
-            if cached and cached.get("models") and (time.time() - cached["ts"]) < MODEL_DISCOVERY_TTL_SECONDS:
+            if cached and cached.get("models") and (time.time() - cached.get("ts", 0.0)) < DISCOVERY_TTL_SECONDS:
                 ordered = list(cached["models"])
-                if provider_id == "gemini":
-                    with _CONFIG_LOCK:
-                        ov = _ADMIN_SECRET_OVERRIDES.get("admin" if is_admin else "bulk", "")
-                    if ov and ov in cached["discovered_set"]:
-                        ordered = [ov] + [m for m in ordered if m != ov]
+                disc_set = cached.get("discovered_set", set())
+                if secret_override and secret_override in disc_set:
+                    ordered = [secret_override] + [m for m in ordered if m != secret_override]
                 return ordered
 
+    keys = snap.get("gemini_keys") or []
     discovered: list[str] = []
-    if provider_id == "gemini":
-        if GENAI_AVAILABLE and api_key:
+    if GENAI_AVAILABLE and keys:
+        for k in keys:
+            if not k or _is_key_auth_invalid(PROVIDER_GEMINI, _fingerprint_key(k)):
+                continue
             try:
-                client = _make_gemini_client(api_key)
-                found = []
+                client = _make_gemini_client(k)
+                found_for_key = []
                 for m in client.models.list():
-                    clean_name = _normalize_model_name(getattr(m, "name", "") or "")
+                    clean_name = _normalize_gemini_model_name(getattr(m, "name", "") or "")
                     supported = (
                         getattr(m, "supported_actions", None)
                         or getattr(m, "supported_generation_methods", None)
@@ -1125,1248 +1049,1072 @@ def _discover_models_for_key(
                     if supported and not any("generateContent" in str(a) for a in supported):
                         continue
                     if clean_name and _is_gemini_eligible(clean_name, is_admin=is_admin):
-                        found.append(clean_name)
-                if found:
-                    discovered = _rank_gemini_models(found, is_admin=is_admin)
-            except Exception as exc:
-                err_s = str(exc).lower()
-                if any(kw in err_s for kw in _AUTH_INVALID_KEYWORDS) or "401" in err_s:
-                    _mark_key_auth_invalid(provider_id, k_fp, sanitize_error_message(exc))
-    else:
-        base_url = str(cfg.get("base_url") or "").rstrip("/")
-        if base_url and api_key:
-            try:
-                resp = requests.get(
-                    f"{base_url}/models",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    timeout=(HTTP_TIMEOUT_CONNECT_S, 20),
-                )
-                if resp.status_code in (401, 403):
-                    _mark_key_auth_invalid(provider_id, k_fp, f"HTTP {resp.status_code}: invalid API key")
-                elif resp.status_code == 200:
-                    payload = resp.json()
-                    raw_items = payload.get("data") if isinstance(payload, dict) else []
-                    ids = []
-                    for item in raw_items or []:
-                        if isinstance(item, dict):
-                            mid = str(item.get("id") or "").strip()
-                            if not mid:
-                                continue
-                            if provider_id == "groq":
-                                if item.get("active") is False:
-                                    continue
-                                if _is_groq_eligible(mid):
-                                    ids.append(mid)
-                            else:
-                                if _is_openai_compat_eligible(mid, free_only=bool(cfg.get("free_only", False))):
-                                    ids.append(mid)
-                    if ids:
-                        discovered = (
-                            _rank_groq_models(ids) if provider_id == "groq" else _rank_openai_compat_models(ids)
-                        )
+                        found_for_key.append(clean_name)
+                if found_for_key:
+                    discovered = list(dict.fromkeys(discovered + found_for_key))
             except Exception:
-                discovered = []
+                continue
 
     if discovered:
+        ranked = _rank_gemini_models(discovered, is_admin=is_admin)
+        disc_set = set(discovered)
         with _DISCOVERY_LOCK:
             _DISCOVERY_CACHE[cache_key] = {
-                "models": list(discovered),
-                "discovered_set": set(discovered),
+                "models": list(ranked),
+                "discovered_set": disc_set,
                 "ts": time.time(),
             }
-        ordered = list(discovered)
-        if provider_id == "gemini":
-            with _CONFIG_LOCK:
-                ov = _ADMIN_SECRET_OVERRIDES.get("admin" if is_admin else "bulk", "")
-            if ov and ov in set(discovered):
-                ordered = [ov] + [m for m in ordered if m != ov]
+        ordered = list(ranked)
+        if secret_override and secret_override in disc_set:
+            ordered = [secret_override] + [m for m in ordered if m != secret_override]
         return ordered
 
     # Failed/empty discovery is NEVER cached
-    return _fallback_models_for_provider(provider_id, is_admin=is_admin)
+    return fallbacks
 
 
-def discover_provider_models(
+def _discover_openai_compat_models(
     provider_id: str,
-    is_admin: bool = False,
+    base_url: str,
+    keys: list[str],
+    eligibility_fn,
+    rank_fn,
+    fallbacks: list[str],
     force_refresh: bool = False,
 ) -> list[str]:
-    """Discovers and merges healthy models across ALL configured keys of a provider."""
-    _ensure_snapshot()
-    with _CONFIG_LOCK:
-        cfg = _PROVIDERS_CONFIG.get(provider_id)
-    if not cfg:
-        return []
-
-    merged: list[str] = []
-    for k in cfg["api_keys"]:
-        k_fp = _key_fingerprint(k)
-        with _BUCKET_LOCK:
-            if (provider_id, k_fp) in _AUTH_INVALID_KEYS:
-                continue
-        found = _discover_models_for_key(provider_id, k, cfg, is_admin=is_admin, force_refresh=force_refresh)
-        for m in found:
-            if m not in merged:
-                merged.append(m)
-
-    if not merged:
-        merged = _fallback_models_for_provider(provider_id, is_admin=is_admin)
-
-    now = time.time()
-    healthy = []
-    with _BUCKET_LOCK:
-        for m in merged:
-            exp = _QUARANTINED_MODELS.get((provider_id, m))
-            if exp is not None and now >= exp:
-                del _QUARANTINED_MODELS[(provider_id, m)]
-                exp = None
-            if exp is None:
-                healthy.append(m)
-    return healthy if healthy else merged
-
-
-def get_gemini_live_models(is_admin: bool = False, force_refresh: bool = False) -> list[str]:
-    return discover_provider_models("gemini", is_admin=is_admin, force_refresh=force_refresh)
-
-
-# ==========================================
-# 8. PER-BUCKET STATE MACHINE & CONCURRENCY LOCK (MITIGATIONS #3, #8, #9)
-# ==========================================
-def _bucket_id(provider_id: str, key_fp: str, model_name: str) -> str:
-    return f"{provider_id}:{key_fp}:{_normalize_model_name(model_name)}"
-
-
-def _get_or_create_bucket_unlocked(provider_id: str, key_fp: str, model_name: str) -> dict[str, Any]:
-    bid = _bucket_id(provider_id, key_fp, model_name)
-    b = _BUCKETS.get(bid)
-    if b is None:
-        b = {
-            "bucket_id": bid,
-            "provider_id": provider_id,
-            "key_fp": key_fp,
-            "model_name": _normalize_model_name(model_name),
-            "state": "READY",
-            "cooldown_until": 0.0,
-            "consecutive_429": 0,
-            "consecutive_schema_fails": 0,
-            "in_flight": False,
-            "last_remaining_req": None,
-            "last_remaining_tok": None,
-            "last_reset_tok_s": None,
-            "success_count": 0,
-            "fail_count": 0,
-            "rpm_429_count": 0,
-            "rpd_exhausted_count": 0,
-            "truncation_count": 0,
-            "purity_reject_count": 0,
-            "schema_fail_count": 0,
-            "total_latency_s": 0.0,
-            "last_error": "",
-        }
-        _BUCKETS[bid] = b
-    return b
-
-
-def _refresh_bucket_expiry_unlocked(b: dict[str, Any], now: float):
-    if b["state"] in ("RPM_COOLDOWN", "RPD_EXHAUSTED", "MODEL_QUARANTINED"):
-        if now >= b["cooldown_until"]:
-            b["state"] = "READY"
-            b["cooldown_until"] = 0.0
-
-
-def _mark_key_auth_invalid(provider_id: str, key_fp: str, reason: str):
-    with _BUCKET_LOCK:
-        _AUTH_INVALID_KEYS[(provider_id, key_fp)] = reason
-        for b in _BUCKETS.values():
-            if b["provider_id"] == provider_id and b["key_fp"] == key_fp:
-                b["state"] = "AUTH_INVALID"
-                b["last_error"] = reason
-
-
-def _quarantine_model(provider_id: str, model_name: str, ttl_s: int, reason: str):
-    clean = _normalize_model_name(model_name)
-    exp = time.time() + max(60, int(ttl_s))
-    with _BUCKET_LOCK:
-        _QUARANTINED_MODELS[(provider_id, clean)] = exp
-        for b in _BUCKETS.values():
-            if b["provider_id"] == provider_id and b["model_name"] == clean:
-                b["state"] = "MODEL_QUARANTINED"
-                b["cooldown_until"] = exp
-                b["last_error"] = reason
-
-
-def _maybe_force_refresh_discovery(provider_id: str, is_admin: bool):
-    now = time.time()
-    with _DISCOVERY_LOCK:
-        last_ts = _LAST_FORCE_REFRESH_TS.get(provider_id, 0.0)
-        if (now - last_ts) < DISCOVERY_RETRY_COOLDOWN_SECONDS:
-            return
-        _LAST_FORCE_REFRESH_TS[provider_id] = now
-    discover_provider_models(provider_id, is_admin=is_admin, force_refresh=True)
-
-
-def _provider_has_healthy_bucket_quick(provider_id: str, api_keys: list[str]) -> bool:
-    if provider_id == "gemini" and not GENAI_AVAILABLE:
-        return False
-    now = time.time()
-    with _BUCKET_LOCK:
-        valid_fps = [
-            _key_fingerprint(k) for k in api_keys if (provider_id, _key_fingerprint(k)) not in _AUTH_INVALID_KEYS
-        ]
-        if not valid_fps:
-            return False
-        known = [
-            b for b in _BUCKETS.values()
-            if b["provider_id"] == provider_id and b["key_fp"] in valid_fps
-        ]
-        if not known:
-            return True
-        for b in known:
-            _refresh_bucket_expiry_unlocked(b, now)
-            q_exp = _QUARANTINED_MODELS.get((provider_id, b["model_name"]))
-            if q_exp is not None and now < q_exp:
-                continue
-            if b["state"] == "READY":
-                return True
-        # If there is at least one valid key whose discovered models aren't all tracked yet
-        tracked_fps = {b["key_fp"] for b in known}
-        if any(fp not in tracked_fps for fp in valid_fps):
-            return True
-    return False
-
-
-def _record_bucket_success(provider_id: str, key_fp: str, model_name: str, latency_s: float):
-    with _BUCKET_LOCK:
-        b = _get_or_create_bucket_unlocked(provider_id, key_fp, model_name)
-        b["success_count"] += 1
-        b["total_latency_s"] += max(0.0, latency_s)
-        b["consecutive_429"] = 0
-        b["consecutive_schema_fails"] = 0
-        b["last_error"] = ""
-
-
-def _record_bucket_proactive_headers(
-    provider_id: str,
-    key_fp: str,
-    model_name: str,
-    headers: Any,
-    est_needed_tokens: int,
-):
-    """Proactive header steering (especially Groq) before hitting HTTP 429."""
-    if not headers:
-        return
-    h_low = {str(k).lower(): v for k, v in dict(headers).items()}
-
-    def _safe_int(val) -> int | None:
-        try:
-            return int(float(str(val).strip()))
-        except Exception:
-            return None
-
-    rem_req = _safe_int(h_low.get("x-ratelimit-remaining-requests"))
-    rem_tok = _safe_int(h_low.get("x-ratelimit-remaining-tokens"))
-    reset_req_s = _parse_duration_header(h_low.get("x-ratelimit-reset-requests"))
-    reset_tok_s = _parse_duration_header(h_low.get("x-ratelimit-reset-tokens"))
-
-    if rem_req is None and rem_tok is None:
-        return
-
-    now = time.time()
-    with _BUCKET_LOCK:
-        b = _get_or_create_bucket_unlocked(provider_id, key_fp, model_name)
-        if rem_req is not None:
-            b["last_remaining_req"] = rem_req
-        if rem_tok is not None:
-            b["last_remaining_tok"] = rem_tok
-        if reset_tok_s is not None:
-            b["last_reset_tok_s"] = reset_tok_s
-
-        if rem_req is not None and rem_req <= 0:
-            wait_s = reset_req_s if (reset_req_s and reset_req_s > 0) else RPM_COOLDOWN_SECONDS
-            if wait_s > 600:
-                b["state"] = "RPD_EXHAUSTED"
-                b["cooldown_until"] = now + min(wait_s, 21600.0)
-                b["rpd_exhausted_count"] += 1
-            else:
-                b["state"] = "RPM_COOLDOWN"
-                b["cooldown_until"] = now + max(wait_s, 30.0)
-            return
-
-        if rem_req is not None and rem_req <= 1:
-            wait_s = reset_req_s if (reset_req_s and reset_req_s > 0) else RPM_COOLDOWN_SECONDS
-            b["state"] = "RPM_COOLDOWN"
-            b["cooldown_until"] = now + max(15.0, min(wait_s, 180.0))
-            return
-
-        if rem_tok is not None and rem_tok < est_needed_tokens:
-            wait_s = reset_tok_s if (reset_tok_s and reset_tok_s > 0) else RPM_COOLDOWN_SECONDS
-            b["state"] = "RPM_COOLDOWN"
-            b["cooldown_until"] = now + max(5.0, min(wait_s, 180.0))
-
-
-def _record_bucket_rate_limit(
-    provider_id: str,
-    key_fp: str,
-    model_name: str,
-    err_text: str,
-    headers: Any = None,
-):
-    low = (err_text or "").lower()
-    h_low = {str(k).lower(): v for k, v in dict(headers or {}).items()}
-    retry_after_s = _parse_duration_header(h_low.get("retry-after"))
-    reset_tok_s = _parse_duration_header(h_low.get("x-ratelimit-reset-tokens"))
-    reset_req_s = _parse_duration_header(h_low.get("x-ratelimit-reset-requests"))
-    clean_err = sanitize_error_message(err_text)
-
-    is_rpd = any(kw in low for kw in _RPD_KEYWORDS)
-    if provider_id == "cloudflare" and any(kw in low for kw in _CF_NEURON_KEYWORDS):
-        is_rpd = True
-
-    now = time.time()
-    with _BUCKET_LOCK:
-        b = _get_or_create_bucket_unlocked(provider_id, key_fp, model_name)
-        b["fail_count"] += 1
-        b["last_error"] = clean_err
-        b["consecutive_429"] += 1
-
-        if is_rpd:
-            b["state"] = "RPD_EXHAUSTED"
-            b["rpd_exhausted_count"] += 1
-            if provider_id == "cloudflare":
-                wait_s = float(_seconds_until_next_utc_midnight())
-            elif reset_req_s and reset_req_s > 600:
-                wait_s = min(reset_req_s, 21600.0)
-            else:
-                wait_s = float(RPD_COOLDOWN_SECONDS)
-            b["cooldown_until"] = now + wait_s
-        elif b["consecutive_429"] >= 3:
-            # 3-strike auto-escalation from RPM cooldown -> RPD exhausted
-            b["state"] = "RPD_EXHAUSTED"
-            b["rpd_exhausted_count"] += 1
-            b["rpm_429_count"] += 1
-            wait_s = float(_seconds_until_next_utc_midnight() if provider_id == "cloudflare" else ESCALATED_RPD_COOLDOWN_SECONDS)
-            b["cooldown_until"] = now + wait_s
-        else:
-            b["state"] = "RPM_COOLDOWN"
-            b["rpm_429_count"] += 1
-            header_wait = retry_after_s or reset_tok_s or 0.0
-            wait_s = max(float(RPM_COOLDOWN_SECONDS), min(header_wait, 300.0)) if header_wait > 0 else float(RPM_COOLDOWN_SECONDS)
-            b["cooldown_until"] = now + wait_s
-
-
-def _record_bucket_generic_fail(
-    provider_id: str,
-    key_fp: str,
-    model_name: str,
-    err_text: str,
-    kind: str = "fail",
-):
-    clean_err = sanitize_error_message(err_text)
-    now = time.time()
-    quarantine_now = False
-    with _BUCKET_LOCK:
-        b = _get_or_create_bucket_unlocked(provider_id, key_fp, model_name)
-        b["fail_count"] += 1
-        b["last_error"] = clean_err
-        if kind == "truncation":
-            b["truncation_count"] += 1
-        elif kind == "purity":
-            b["purity_reject_count"] += 1
-        elif kind == "schema":
-            b["schema_fail_count"] += 1
-            b["consecutive_schema_fails"] += 1
-            if b["consecutive_schema_fails"] >= 3:
-                b["state"] = "MODEL_QUARANTINED"
-                b["cooldown_until"] = now + SCHEMA_QUARANTINE_TTL_SECONDS
-                b["consecutive_schema_fails"] = 0
-                quarantine_now = True
-        elif kind == "transient":
-            b["state"] = "RPM_COOLDOWN"
-            b["cooldown_until"] = now + 45.0
-    if quarantine_now:
-        # Leave cooldown localized to the bucket or short-term model cooldown
-        pass
-
-
-def _release_in_flight(provider_id: str, key_fp: str, model_name: str):
-    with _BUCKET_LOCK:
-        bid = _bucket_id(provider_id, key_fp, model_name)
-        b = _BUCKETS.get(bid)
-        if b is not None:
-            b["in_flight"] = False
-
-
-def get_shortest_cooldown_seconds(provider_ids: list[str] | None = None) -> int:
-    now = time.time()
-    shortest = None
-    with _BUCKET_LOCK:
-        for b in _BUCKETS.values():
-            if provider_ids is not None and b["provider_id"] not in provider_ids:
-                continue
-            if b["state"] in ("RPM_COOLDOWN", "RPD_EXHAUSTED"):
-                rem = max(0, int(b["cooldown_until"] - now))
-                if rem > 0 and (shortest is None or rem < shortest):
-                    shortest = rem
-    return int(shortest or 0)
-
-
-def reset_provider_cooldowns(refresh_discovery: bool = False):
-    """Clears transient RPM/RPD/model-quarantine cooldowns (re-enables auth checks if refreshed)."""
-    with _BUCKET_LOCK:
-        _QUARANTINED_MODELS.clear()
-        if refresh_discovery:
-            _AUTH_INVALID_KEYS.clear()
-        for b in _BUCKETS.values():
-            if b["state"] != "AUTH_INVALID" or refresh_discovery:
-                b["state"] = "READY"
-                b["cooldown_until"] = 0.0
-                b["consecutive_429"] = 0
-                b["consecutive_schema_fails"] = 0
-                b["last_remaining_req"] = None
-                b["last_remaining_tok"] = None
-    if refresh_discovery:
+    cache_key = f"{provider_id}:bulk"
+    if not force_refresh:
         with _DISCOVERY_LOCK:
-            _DISCOVERY_CACHE.clear()
-            _LAST_FORCE_REFRESH_TS.clear()
-        for pid in get_configured_provider_ids():
-            discover_provider_models(pid, is_admin=False, force_refresh=True)
-            if pid == "gemini":
-                discover_provider_models(pid, is_admin=True, force_refresh=True)
+            cached = _DISCOVERY_CACHE.get(cache_key)
+            if cached and cached.get("models") and (time.time() - cached.get("ts", 0.0)) < DISCOVERY_TTL_SECONDS:
+                return list(cached["models"])
 
-
-# ==========================================
-# 9. CANDIDATE BUCKET SELECTION (TWO-BRAIN + ROUND-ROBIN)
-# ==========================================
-def _rotated_keys(provider_id: str, keys: list[str]) -> list[str]:
-    if len(keys) <= 1:
-        return list(keys)
-    with _CURSOR_LOCK:
-        start = _KEY_CURSOR.get(provider_id, 0) % len(keys)
-        _KEY_CURSOR[provider_id] = (start + 1) % len(keys)
-    return keys[start:] + keys[:start]
-
-
-def _build_candidate_list(
-    provider_order: list[str],
-    is_admin: bool,
-    exclude_models: set[str],
-    attempted_buckets: set[str],
-) -> tuple[list[tuple[str, str, str, dict[str, Any]]], bool]:
-    """
-    Returns (available_candidates, has_busy_only_bucket).
-    Each candidate is (provider_id, api_key, model_name, provider_cfg).
-    Respects model-tier ranking while alternating keys round-robin per tier,
-    and deprioritizes exclude_models (used for Two-Brain adversarial diversity).
-    """
-    primary_cands: list[tuple[str, str, str, dict[str, Any]]] = []
-    deferred_cands: list[tuple[str, str, str, dict[str, Any]]] = []
-    busy_exists = False
-    now = time.time()
-
-    for pid in provider_order:
-        with _CONFIG_LOCK:
-            cfg = _PROVIDERS_CONFIG.get(pid)
-        if not cfg or not cfg["api_keys"]:
+    discovered: list[str] = []
+    url = f"{base_url.rstrip('/')}/models"
+    for k in keys or []:
+        if not k or _is_key_auth_invalid(provider_id, _fingerprint_key(k)):
             continue
-        if pid == "gemini" and not GENAI_AVAILABLE:
-            continue
-
-        keys_rot = _rotated_keys(pid, cfg["api_keys"])
-        valid_keys = []
-        with _BUCKET_LOCK:
-            for k in keys_rot:
-                if (pid, _key_fingerprint(k)) not in _AUTH_INVALID_KEYS:
-                    valid_keys.append(k)
-        if not valid_keys:
-            continue
-
-        # Discover models across valid keys (cached for 1h after first call)
-        key_models_map: dict[str, list[str]] = {}
-        ordered_union: list[str] = []
-        for k in valid_keys:
-            k_fp = _key_fingerprint(k)
-            ms = _discover_models_for_key(pid, k, cfg, is_admin=is_admin, force_refresh=False)
-            key_models_map[k_fp] = ms
-            for m in ms:
-                if m not in ordered_union:
-                    ordered_union.append(m)
-
-        # Rank model tier first, alternating keys across each model (spreads RPD evenly across Gemini keys)
-        for model_name in ordered_union:
-            for k in valid_keys:
-                k_fp = _key_fingerprint(k)
-                if model_name not in key_models_map.get(k_fp, []):
+        try:
+            resp = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {k}"},
+                timeout=DISCOVERY_TIMEOUT_SECONDS,
+            )
+            if resp.status_code in (401, 403):
+                _mark_key_auth_invalid(provider_id, _fingerprint_key(k), f"HTTP {resp.status_code} during /models")
+                continue
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            items = data.get("data", []) if isinstance(data, dict) else []
+            found = []
+            for item in items:
+                if not isinstance(item, dict):
                     continue
-                bid = _bucket_id(pid, k_fp, model_name)
-                if bid in attempted_buckets:
+                if item.get("active") is False:
                     continue
-                with _BUCKET_LOCK:
-                    q_exp = _QUARANTINED_MODELS.get((pid, _normalize_model_name(model_name)))
-                    if q_exp is not None:
-                        if now >= q_exp:
-                            del _QUARANTINED_MODELS[(pid, _normalize_model_name(model_name))]
-                        else:
-                            continue
-                    b = _get_or_create_bucket_unlocked(pid, k_fp, model_name)
-                    _refresh_bucket_expiry_unlocked(b, now)
-                    if b["state"] != "READY":
-                        continue
-                    if b["in_flight"]:
-                        busy_exists = True
-                        continue
+                mid = str(item.get("id") or "").strip()
+                if mid and eligibility_fn(mid):
+                    found.append(mid)
+            if found:
+                discovered = list(dict.fromkeys(discovered + found))
+                break
+        except Exception:
+            continue
 
-                tag_key = f"{pid}:{_normalize_model_name(model_name)}"
-                is_excluded = (
-                    _normalize_model_name(model_name) in exclude_models
-                    or tag_key in exclude_models
-                    or format_model_tag(pid, model_name) in exclude_models
-                )
-                entry = (pid, k, _normalize_model_name(model_name), cfg)
-                if is_excluded:
-                    deferred_cands.append(entry)
-                else:
-                    primary_cands.append(entry)
+    if discovered:
+        ranked = rank_fn(discovered)
+        if ranked:
+            with _DISCOVERY_LOCK:
+                _DISCOVERY_CACHE[cache_key] = {
+                    "models": list(ranked),
+                    "discovered_set": set(ranked),
+                    "ts": time.time(),
+                }
+            return list(ranked)
 
-    return primary_cands + deferred_cands, busy_exists
+    # Never cache failed/empty discovery
+    return list(fallbacks)
 
 
-def _try_acquire_bucket(provider_id: str, key_fp: str, model_name: str) -> bool:
-    now = time.time()
-    with _BUCKET_LOCK:
-        if (provider_id, key_fp) in _AUTH_INVALID_KEYS:
-            return False
-        q_exp = _QUARANTINED_MODELS.get((provider_id, _normalize_model_name(model_name)))
-        if q_exp is not None and now < q_exp:
-            return False
-        b = _get_or_create_bucket_unlocked(provider_id, key_fp, model_name)
-        _refresh_bucket_expiry_unlocked(b, now)
-        if b["state"] != "READY" or b["in_flight"]:
-            return False
-        b["in_flight"] = True
-        return True
+def discover_provider_models(provider_id: str, is_admin: bool = False, force_refresh: bool = False) -> list[str]:
+    pid = str(provider_id or "").strip().lower()
+    snap = _ensure_snapshot()
+
+    if pid == PROVIDER_GEMINI:
+        return _discover_gemini_live(is_admin=is_admin, force_refresh=force_refresh)
+    if pid == PROVIDER_GROQ:
+        return _discover_openai_compat_models(
+            PROVIDER_GROQ,
+            GROQ_BASE_URL,
+            snap.get("groq_keys") or [],
+            _is_groq_eligible,
+            _rank_groq_models,
+            GROQ_FALLBACK_MODELS,
+            force_refresh=force_refresh,
+        )
+    if pid == PROVIDER_CLOUDFLARE:
+        return list(CLOUDFLARE_CURATED_MODELS)
+    if pid == PROVIDER_COHERE:
+        return list(COHERE_CURATED_MODELS)
+    if pid == PROVIDER_MISTRAL:
+        return _discover_openai_compat_models(
+            PROVIDER_MISTRAL,
+            MISTRAL_BASE_URL,
+            snap.get("mistral_keys") or [],
+            lambda m: any(t in m.lower() for t in ("mistral", "ministral")) and "embed" not in m.lower() and "ocr" not in m.lower(),
+            lambda ms: sorted(
+                list(dict.fromkeys(ms)),
+                key=lambda x: (
+                    3 if "large" in x.lower() else (2 if "medium" in x.lower() else (1 if "small" in x.lower() else 0)),
+                    "latest" in x.lower(),
+                    x.lower(),
+                ),
+                reverse=True,
+            ),
+            MISTRAL_FALLBACK_MODELS,
+            force_refresh=force_refresh,
+        )
+    if pid == PROVIDER_OPENROUTER:
+        return _discover_openai_compat_models(
+            PROVIDER_OPENROUTER,
+            OPENROUTER_BASE_URL,
+            snap.get("openrouter_keys") or [],
+            lambda m: str(m).endswith(":free"),
+            _rank_openrouter_free_models,
+            OPENROUTER_FALLBACK_FREE_MODELS,
+            force_refresh=force_refresh,
+        )
+
+    custom = (snap.get("custom_providers") or {}).get(pid)
+    if custom:
+        if custom.get("models"):
+            return list(custom["models"])
+        return _discover_openai_compat_models(
+            pid,
+            custom["base_url"],
+            custom.get("keys") or [],
+            lambda m: bool(m),
+            lambda ms: list(dict.fromkeys(ms)),
+            [],
+            force_refresh=force_refresh,
+        )
+    return []
 
 
 # ==========================================
-# 10. SCHEMA SPEC, JSON REPAIR & ARABIC PURITY GUARD (MITIGATIONS #5, #6)
+# 7. HEADER PARSING, JSON HARDENING & ARABIC PURITY GUARD
 # ==========================================
-def _build_compact_schema_spec(schema_type: type[BaseModel]) -> str:
-    """Produces a compact, cache-friendly JSON contract string for OpenAI-compatible models."""
+def _parse_duration_to_seconds(raw: Any) -> float:
+    """Parses Groq/HTTP reset headers like '1m14.5s', '450ms', '2h3m', or '30'."""
+    if raw is None:
+        return 0.0
+    s = str(raw).strip()
+    if not s:
+        return 0.0
     try:
-        raw_schema = schema_type.model_json_schema()
+        return max(0.0, float(s))
+    except ValueError:
+        pass
+    total = 0.0
+    matched = False
+    for num_str, unit in _DURATION_PART_RE.findall(s):
+        matched = True
+        val = float(num_str)
+        u = unit.lower()
+        if u == "ms":
+            total += val / 1000.0
+        elif u == "s":
+            total += val
+        elif u == "m":
+            total += val * 60.0
+        elif u == "h":
+            total += val * 3600.0
+    return max(0.0, total) if matched else 0.0
+
+
+def _apply_proactive_rate_headers(
+    bucket_key: tuple[str, str, str],
+    headers: dict[str, Any],
+    estimated_tokens: int,
+    status_code: int,
+) -> float:
+    """
+    Inspects x-ratelimit-* and retry-after headers on EVERY response (200 and 429).
+    Proactively places a Groq/OpenAI-compat bucket into cooldown BEFORE hitting 429
+    when remaining tokens drop below call size or remaining requests <= 1 (Mitigation #8).
+    Returns parsed retry_after/reset seconds if available.
+    """
+    if not headers:
+        return 0.0
+    low_h = {str(k).lower(): v for k, v in headers.items()}
+
+    retry_after_s = _parse_duration_to_seconds(low_h.get("retry-after"))
+    reset_req_s = _parse_duration_to_seconds(low_h.get("x-ratelimit-reset-requests"))
+    reset_tok_s = _parse_duration_to_seconds(low_h.get("x-ratelimit-reset-tokens"))
+
+    rem_req = None
+    rem_tok = None
+    try:
+        if low_h.get("x-ratelimit-remaining-requests") is not None:
+            rem_req = int(float(str(low_h["x-ratelimit-remaining-requests"]).strip()))
     except Exception:
-        return "Return a single valid JSON object matching the requested fields."
+        rem_req = None
+    try:
+        if low_h.get("x-ratelimit-remaining-tokens") is not None:
+            rem_tok = int(float(str(low_h["x-ratelimit-remaining-tokens"]).strip()))
+    except Exception:
+        rem_tok = None
 
-    defs = raw_schema.get("$defs") or raw_schema.get("definitions") or {}
+    with _STATE_LOCK:
+        b_st = _ensure_bucket_state_locked(bucket_key)
+        if rem_req is not None:
+            b_st["last_remaining_req"] = rem_req
+        if rem_tok is not None:
+            b_st["last_remaining_tok"] = rem_tok
 
-    def _describe_prop(prop_schema: dict[str, Any]) -> Any:
+    if status_code == 200:
+        token_threshold = max(1200, int(estimated_tokens or 1500))
+        if rem_req is not None and rem_req <= 1:
+            is_daily = reset_req_s > 600.0
+            wait_s = reset_req_s if reset_req_s > 0 else (DEFAULT_RPD_COOLDOWN_SECONDS if is_daily else 60.0)
+            _record_bucket_cooldown(
+                bucket_key,
+                is_rpd=is_daily,
+                cooldown_seconds=wait_s + 1.0,
+                err_msg=f"Proactive header steer: remaining_requests={rem_req}",
+                count_as_429=False,
+            )
+        elif rem_tok is not None and rem_tok < token_threshold:
+            wait_s = reset_tok_s if reset_tok_s > 0 else 45.0
+            _record_bucket_cooldown(
+                bucket_key,
+                is_rpd=False,
+                cooldown_seconds=wait_s + 1.0,
+                err_msg=f"Proactive header steer: remaining_tokens={rem_tok} < {token_threshold}",
+                count_as_429=False,
+            )
+
+    return max(retry_after_s, reset_tok_s if status_code == 429 else 0.0)
+
+
+def _get_compact_schema_spec(schema_type: Type[BaseModel]) -> str:
+    """Caches a concise JSON structure blueprint derived from a Pydantic v2 schema."""
+    with _SCHEMA_HINT_LOCK:
+        cached = _SCHEMA_HINT_CACHE.get(schema_type)
+        if cached:
+            return cached
+
+    schema = schema_type.model_json_schema()
+    defs = schema.get("$defs") or {}
+
+    def _describe(prop_schema: dict[str, Any]) -> Any:
         if "$ref" in prop_schema:
             ref_name = prop_schema["$ref"].split("/")[-1]
-            ref_obj = defs.get(ref_name, {})
-            return _describe_obj(ref_obj)
-        p_type = prop_schema.get("type", "string")
-        if p_type == "array":
-            item_s = prop_schema.get("items") or {}
-            return [_describe_prop(item_s)]
-        if p_type == "object":
-            return _describe_obj(prop_schema)
-        if p_type == "integer":
-            return "integer"
-        if p_type == "boolean":
-            return "boolean"
-        if p_type == "number":
-            return "number"
+            return _describe(defs.get(ref_name, {}))
+        ptype = prop_schema.get("type")
+        if ptype == "object" or "properties" in prop_schema:
+            props = prop_schema.get("properties") or {}
+            return {k: _describe(v) for k, v in props.items()}
+        if ptype == "array":
+            return [_describe(prop_schema.get("items") or {})]
+        if ptype == "integer":
+            return 0
+        if ptype == "boolean":
+            return False
+        if ptype == "number":
+            return 0.0
         desc = str(prop_schema.get("description") or "").strip()
-        if desc and len(desc) <= 90:
-            return f"string ({desc})"
-        return "string"
+        return f"string ({desc[:75]})" if desc else "string"
 
-    def _describe_obj(obj_schema: dict[str, Any]) -> dict[str, Any]:
-        props = obj_schema.get("properties") or {}
-        out = {}
-        for k, v in props.items():
-            out[k] = _describe_prop(v if isinstance(v, dict) else {})
-        return out
-
-    compact = _describe_obj(raw_schema)
-    return (
-        "OUTPUT FORMAT (STRICT JSON ONLY — NO markdown fences, NO prose, NO <think> tags):\n"
-        + json.dumps(compact, ensure_ascii=False)
+    example_obj = _describe(schema)
+    spec_text = (
+        "OUTPUT FORMAT (STRICT JSON ONLY):\n"
+        "Return ONLY one valid JSON object matching this exact schema (no Markdown fences, no <think> tags, no commentary):\n"
+        + json.dumps(example_obj, ensure_ascii=False)
     )
+    with _SCHEMA_HINT_LOCK:
+        _SCHEMA_HINT_CACHE[schema_type] = spec_text
+    return spec_text
 
 
-def _coerce_id_fields(obj: Any) -> Any:
-    """Coerces stringified integer IDs ('1' -> 1) recursively for 'id' and 'row_id'."""
-    if isinstance(obj, dict):
-        new_d = {}
-        for k, v in obj.items():
-            if k in ("id", "row_id") and isinstance(v, str):
-                s = v.strip()
-                if re.fullmatch(r"-?\d+", s):
-                    new_d[k] = int(s)
-                else:
-                    new_d[k] = v
-            else:
-                new_d[k] = _coerce_id_fields(v)
-        return new_d
+def _strip_reasoning_and_fences(raw_text: str) -> str:
+    text = str(raw_text or "")
+    text = _THINK_BLOCK_RE.sub("", text)
+    text = _UNCLOSED_THINK_RE.sub("", text)
+    text = text.replace("```json", "").replace("```JSON", "").replace("```", "").strip()
+    return text
+
+
+def _coerce_schema_types(obj: Any) -> Any:
+    """Coerces stringified integer IDs ('1' -> 1) and ensures table cell arrays contain strings."""
     if isinstance(obj, list):
-        return [_coerce_id_fields(x) for x in obj]
+        return [_coerce_schema_types(x) for x in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("id", "row_id", "table_id") and isinstance(v, str):
+                m = re.search(r"-?\d+", v.strip())
+                out[k] = int(m.group(0)) if m else v
+            elif k == "cells" and isinstance(v, list):
+                out[k] = ["" if c is None else str(c) for c in v]
+            else:
+                out[k] = _coerce_schema_types(v)
+        return out
     return obj
 
 
-def _parse_and_validate_json(raw_text: str, schema_type: type[BaseModel]) -> dict[str, Any]:
-    if not raw_text or not str(raw_text).strip():
-        raise SchemaValidationError("Model returned empty response text.")
+def _extract_and_validate_json(raw_text: str, schema_type: Type[BaseModel]) -> dict[str, Any]:
+    cleaned = _strip_reasoning_and_fences(raw_text)
+    if not cleaned:
+        raise ValueError("Empty response body from model.")
 
-    cleaned = _THINK_BLOCK_RE.sub("", str(raw_text)).strip()
-    cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
-
-    # Try direct parse first, then extract outermost {...} object
     parsed = None
     try:
         parsed = json.loads(cleaned)
     except Exception:
         match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            raise SchemaValidationError("No JSON object found in model output.")
-        candidate = match.group(0)
-        try:
-            parsed = json.loads(candidate)
-        except Exception as exc:
-            raise SchemaValidationError(f"Malformed JSON: {exc}") from exc
+        if match:
+            parsed = json.loads(match.group(0))
+        else:
+            raise ValueError("Model response did not contain a valid JSON object.")
 
     if not isinstance(parsed, dict):
-        raise SchemaValidationError("Model returned non-object JSON payload.")
+        raise ValueError("Model returned non-object JSON payload.")
 
-    coerced = _coerce_id_fields(parsed)
-    try:
-        validated = schema_type.model_validate(coerced)
-        return validated.model_dump()
-    except Exception as exc:
-        raise SchemaValidationError(f"Schema validation failed: {exc}") from exc
+    coerced = _coerce_schema_types(parsed)
+    validated = schema_type.model_validate(coerced)
+    return validated.model_dump()
 
 
-def check_arabic_purity(
-    text: str,
-    source_text: str = "",
-    check_english_leakage: bool = True,
-) -> list[str]:
+def check_arabic_purity(parsed_payload: Any, allow_raw_english: bool = False) -> tuple[bool, str]:
     """
-    Returns purity defect tags found in an Arabic output string:
-    - CJK / Cyrillic / Hangul characters
-    - Leftover <think> tags
-    - Raw Markdown ** bold markers
-    - Untranslated English clauses (3+ consecutive Latin words outside URLs/emails)
+    Validates all Arabic deliverable strings inside a parsed response (Failure Mitigation #6).
+    Rejects CJK/Japanese/Hangul/Cyrillic characters, <think> tags, raw Markdown '**',
+    or untranslated English clauses (3+ consecutive Latin words).
     """
-    s = str(text or "")
-    if not s.strip():
-        return []
-    issues = []
-    if _FOREIGN_SCRIPT_RE.search(s):
-        issues.append("foreign_script_leakage")
-    if _THINK_TAG_LEFTOVER_RE.search(s):
-        issues.append("think_tag_leakage")
-    if "**" in s:
-        issues.append("raw_markdown_bold")
-    if check_english_leakage:
-        cleaned = _URL_EMAIL_RE.sub(" ", s)
-        runs = _EN_CLAUSE_RE.findall(cleaned)
-        if any(len(re.sub(r"\s+", "", r)) >= 12 for r in runs):
-            # If caller provided source text, ignore only when source itself had < 4 English words
-            if not source_text or len(_EN_WORD_RE.findall(source_text)) >= 4:
-                issues.append("english_clause_leakage")
-    return issues
+    def _inspect_str(text: str, field_name: str) -> tuple[bool, str]:
+        s = str(text or "")
+        if not s.strip():
+            return True, ""
+        if _FOREIGN_SCRIPT_RE.search(s):
+            return False, f"Foreign CJK/Cyrillic script detected in '{field_name}'"
+        if "<think" in s.lower() or "</think>" in s.lower():
+            return False, f"Reasoning <think> tag leaked in '{field_name}'"
+        if "**" in s:
+            return False, f"Raw Markdown '**' leaked in '{field_name}'"
+        if not allow_raw_english:
+            scrubbed = _URL_OR_EMAIL_RE.sub(" ", s)
+            runs = _LATIN_CLAUSE_RE.findall(scrubbed)
+            if any(len(re.sub(r"\s+", "", r)) >= 12 for r in runs):
+                return False, f"Untranslated English clause leaked in '{field_name}'"
+        return True, ""
 
-
-def _inspect_payload_purity(
-    data: dict[str, Any],
-    arabic_fields: tuple[str, ...] | None = None,
-    latin_allowed_fields: set[str] | None = None,
-) -> list[str]:
-    allowed_latin = latin_allowed_fields if latin_allowed_fields is not None else _DEFAULT_LATIN_ALLOWED_FIELDS
-    found: list[str] = []
-
-    def _walk(node: Any, field_name: str):
+    def _walk(node: Any, parent_key: str = "") -> tuple[bool, str]:
         if isinstance(node, dict):
             for k, v in node.items():
-                _walk(v, str(k))
+                if k in _ARABIC_DELIVERABLE_FIELDS:
+                    if isinstance(v, str):
+                        ok, reason = _inspect_str(v, k)
+                        if not ok:
+                            return False, reason
+                    elif isinstance(v, list):
+                        for elem in v:
+                            if isinstance(elem, str):
+                                ok, reason = _inspect_str(elem, k)
+                                if not ok:
+                                    return False, reason
+                elif isinstance(v, (dict, list)):
+                    ok, reason = _walk(v, k)
+                    if not ok:
+                        return False, reason
         elif isinstance(node, list):
             for item in node:
-                _walk(item, field_name)
-        elif isinstance(node, str):
-            check_this_for_english = (
-                (arabic_fields is not None and field_name in arabic_fields)
-                or (arabic_fields is None and field_name not in allowed_latin)
-            )
-            # Only run strict foreign-script / <think> on metadata fields; full purity on Arabic fields
-            if check_this_for_english:
-                found.extend(check_arabic_purity(node, check_english_leakage=True))
-            else:
-                if _FOREIGN_SCRIPT_RE.search(node):
-                    found.append("foreign_script_leakage")
-                if _THINK_TAG_LEFTOVER_RE.search(node):
-                    found.append("think_tag_leakage")
+                ok, reason = _walk(item, parent_key)
+                if not ok:
+                    return False, reason
+        elif isinstance(node, str) and parent_key in _ARABIC_DELIVERABLE_FIELDS:
+            return _inspect_str(node, parent_key)
+        return True, ""
 
-    _walk(data, "")
-    return list(dict.fromkeys(found))
+    if isinstance(parsed_payload, str):
+        return _inspect_str(parsed_payload, "text")
+    return _walk(parsed_payload)
+
+
+def _classify_error(provider_id: str, status_code: Optional[int], err_msg: str) -> str:
+    low = (err_msg or "").lower()
+    if status_code in (401, 403) or any(k in low for k in _AUTH_ERROR_KEYWORDS):
+        return STATE_AUTH_INVALID
+    if status_code == 404 or any(k in low for k in _MODEL_UNAVAILABLE_KEYWORDS):
+        return STATE_MODEL_QUARANTINED
+    if provider_id == PROVIDER_CLOUDFLARE and (
+        status_code == 429 or any(k in low for k in ("10000 neurons", "daily free allocation", "neurons", "quota"))
+    ):
+        return STATE_RPD_EXHAUSTED
+    if any(k in low for k in _RPD_ERROR_KEYWORDS):
+        return STATE_RPD_EXHAUSTED
+    if status_code in (429, 500, 502, 503, 504) or any(k in low for k in _RPM_ERROR_KEYWORDS):
+        return STATE_RPM_COOLDOWN
+    return "TRANSIENT"
 
 
 # ==========================================
-# 11. LOW-LEVEL PROVIDER INVOCATIONS
+# 8. LOW-LEVEL PROVIDER INVOCATION
 # ==========================================
-def _invoke_gemini_raw(
-    api_key: str,
+def _make_gemini_client(api_key: str):
+    try:
+        return genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
+    except Exception:
+        return genai.Client(api_key=api_key)
+
+
+def _invoke_gemini_bucket(
+    cred: dict[str, str],
     model_name: str,
     system_instruction: str,
-    cacheable_prefix: str,
-    user_prompt: str,
-    schema_type: type[BaseModel],
+    static_prefix: str,
+    user_content: str,
+    schema_type: Type[BaseModel],
     temperature: float,
-    max_output_tokens: int,
-) -> tuple[str, Any]:
-    client = _make_gemini_client(api_key)
-    sys_parts = [p.strip() for p in (system_instruction, cacheable_prefix) if p and p.strip()]
-    full_sys = "\n\n".join(sys_parts) if sys_parts else None
+    max_tokens: int,
+) -> dict[str, Any]:
+    if not GENAI_AVAILABLE:
+        raise RuntimeError("google-genai package is not installed.")
 
+    client = _make_gemini_client(cred["api_key"])
+    combined_prompt = f"{static_prefix}\n\n{user_content}".strip() if static_prefix else user_content
     cfg_kwargs: dict[str, Any] = {
         "response_mime_type": "application/json",
         "response_schema": schema_type,
         "safety_settings": _GEMINI_SAFETY_SETTINGS,
         "temperature": temperature,
-        "max_output_tokens": max_output_tokens,
+        "max_output_tokens": int(max_tokens or PROVIDER_MAX_TOKENS[PROVIDER_GEMINI]),
     }
-    if full_sys:
-        cfg_kwargs["system_instruction"] = full_sys
+    if system_instruction:
+        cfg_kwargs["system_instruction"] = system_instruction
 
     cfg = genai_types.GenerateContentConfig(**cfg_kwargs)
     response = client.models.generate_content(
         model=model_name,
-        contents=user_prompt,
+        contents=combined_prompt,
         config=cfg,
     )
 
-    # Immediate truncation check before JSON parsing
+    # Detect MAX_TOKENS truncation immediately (Failure Mitigation #1)
     candidates = getattr(response, "candidates", None) or []
-    for cand in candidates:
-        f_reason = getattr(cand, "finish_reason", None)
-        f_name = str(getattr(f_reason, "name", f_reason) or "").upper()
-        if "MAX_TOKENS" in f_name or "LENGTH" in f_name:
-            raise TruncatedOutputError(f"Gemini output truncated ({f_name}).", model_tag=format_model_tag("gemini", model_name))
+    if candidates:
+        fin = str(getattr(candidates[0], "finish_reason", "") or "").upper()
+        if "MAX_TOKENS" in fin or fin == "LENGTH":
+            raw_prev = str(getattr(response, "text", "") or "")[:200]
+            raise TruncatedOutputError(
+                f"Gemini truncated output (finish_reason={fin})",
+                model_label=format_model_label(PROVIDER_GEMINI, model_name),
+                raw_preview=raw_prev,
+            )
 
-    raw_text = ""
-    try:
-        raw_text = getattr(response, "text", None) or ""
-    except Exception:
-        raw_text = ""
-    if not raw_text and candidates:
-        parts = getattr(getattr(candidates[0], "content", None), "parts", None) or []
-        raw_text = "".join(str(getattr(p, "text", "") or "") for p in parts)
-    return raw_text, {}
+    raw_text = str(getattr(response, "text", "") or "")
+    return _extract_and_validate_json(raw_text, schema_type)
 
 
-def _extract_openai_error_text(resp: requests.Response) -> str:
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            if "error" in data:
-                return json.dumps(data["error"], ensure_ascii=False)
-            if "errors" in data:
-                return json.dumps(data["errors"], ensure_ascii=False)
-            return json.dumps(data, ensure_ascii=False)
-    except Exception:
-        pass
-    return (resp.text or f"HTTP {resp.status_code}")[:600]
-
-
-def _invoke_openai_compat_raw(
-    cfg: dict[str, Any],
-    api_key: str,
-    model_name: str,
-    system_instruction: str,
-    cacheable_prefix: str,
-    user_prompt: str,
-    schema_type: type[BaseModel],
-    temperature: float,
-    max_tokens: int,
-    use_json_mode: bool = True,
-) -> tuple[str, dict[str, Any]]:
-    base_url = str(cfg.get("base_url") or "").rstrip("/")
-    url = f"{base_url}/chat/completions"
-
-    # Prompt caching prefix stability: static instructions + schema + micro-glossary in system; variable chunk in user
-    schema_spec = _build_compact_schema_spec(schema_type)
-    sys_parts = [p.strip() for p in (system_instruction, schema_spec, cacheable_prefix) if p and p.strip()]
-    system_content = "\n\n".join(sys_parts)
-
-    body: dict[str, Any] = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-    }
-    if use_json_mode:
-        body["response_format"] = {"type": "json_object"}
-
+def _get_openai_compat_endpoint(provider_id: str, cred: dict[str, str]) -> tuple[str, dict[str, str], int]:
+    pid = provider_id.lower()
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {cred['api_key']}",
         "Content-Type": "application/json",
     }
-    if cfg["provider_id"] == "openrouter":
-        headers["HTTP-Referer"] = "https://streamlit.app"
-        headers["X-Title"] = "Arabic Essay Service Hub"
+    if pid == PROVIDER_GROQ:
+        return f"{GROQ_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_GROQ]
+    if pid == PROVIDER_CLOUDFLARE:
+        aid = cred.get("account_id", "")
+        url = f"[https://api.cloudflare.com/client/v4/accounts/](https://api.cloudflare.com/client/v4/accounts/){aid}/ai/v1/chat/completions"
+        return url, headers, PROVIDER_MAX_TOKENS[PROVIDER_CLOUDFLARE]
+    if pid == PROVIDER_COHERE:
+        return f"{COHERE_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_COHERE]
+    if pid == PROVIDER_MISTRAL:
+        return f"{MISTRAL_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_MISTRAL]
+    if pid == PROVIDER_OPENROUTER:
+        headers["HTTP-Referer"] = "[https://streamlit.app](https://streamlit.app)"
+        headers["X-Title"] = "Arabic Essay Service Coordinator Hub"
+        return f"{OPENROUTER_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_OPENROUTER]
 
-    resp = requests.post(
-        url,
-        headers=headers,
-        json=body,
-        timeout=(HTTP_TIMEOUT_CONNECT_S, HTTP_TIMEOUT_READ_S),
-    )
-
-    if resp.status_code == 200:
-        data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise SchemaValidationError(f"{cfg['display_name']} returned no choices.")
-        choice0 = choices[0] or {}
-        finish_reason = str(choice0.get("finish_reason") or "").lower()
-        if finish_reason == "length":
-            raise TruncatedOutputError(
-                f"{cfg['display_name']} output truncated (finish_reason=length).",
-                model_tag=format_model_tag(cfg["provider_id"], model_name),
-            )
-        msg_obj = choice0.get("message") or {}
-        content = msg_obj.get("content", "")
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text", "") if isinstance(part, dict) else part) for part in content
-            )
-        return str(content or ""), dict(resp.headers or {})
-
-    err_text = _extract_openai_error_text(resp)
-    err_low = err_text.lower()
-
-    # Handle HTTP 400 max_tokens too large once with 4096 fallback
-    if resp.status_code == 400 and "max_tokens" in err_low and max_tokens > 4096:
-        return _invoke_openai_compat_raw(
-            cfg, api_key, model_name, system_instruction, cacheable_prefix,
-            user_prompt, schema_type, temperature, 4096, use_json_mode=use_json_mode,
-        )
-
-    # Single automatic retry without response_format if provider rejects JSON mode
-    if resp.status_code == 400 and use_json_mode and any(kw in err_low for kw in _JSON_MODE_UNSUPPORTED_KEYWORDS):
-        # If Groq's json_validate_failed looks truncated rather than unsupported, surface TruncatedOutputError
-        if "json_validate_failed" in err_low and any(kw in err_low for kw in _TRUNCATION_ERROR_KEYWORDS):
-            raise TruncatedOutputError(
-                f"{cfg['display_name']} truncated JSON validation.",
-                model_tag=format_model_tag(cfg["provider_id"], model_name),
-            )
-        return _invoke_openai_compat_raw(
-            cfg, api_key, model_name, system_instruction, cacheable_prefix,
-            user_prompt, schema_type, temperature, max_tokens, use_json_mode=False,
-        )
-
-    err = RuntimeError(f"HTTP {resp.status_code}: {err_text}")
-    setattr(err, "status_code", resp.status_code)
-    setattr(err, "response_headers", dict(resp.headers or {}))
-    setattr(err, "raw_error_text", err_text)
-    raise err
+    snap = _ensure_snapshot()
+    custom = (snap.get("custom_providers") or {}).get(pid)
+    if not custom:
+        raise ValueError(f"Unknown provider '{provider_id}'")
+    base = str(custom["base_url"]).rstrip("/")
+    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    return url, headers, int(custom.get("max_tokens") or 4096)
 
 
-# ==========================================
-# 12. PUBLIC UNIFIED ROUTER ENTRY POINT
-# ==========================================
-def generate_structured_json(
+def _invoke_openai_compat_bucket(
+    provider_id: str,
+    cred: dict[str, str],
+    model_name: str,
     system_instruction: str,
-    user_prompt: str,
-    schema_type: type[BaseModel],
-    cacheable_prefix: str = "",
-    task_role: str = "pass1",
-    temperature: float = 0.1,
-    pinned_provider: str | None = None,
-    exclude_models: set[str] | list[str] | None = None,
-    max_hops: int = DEFAULT_MAX_HOPS,
-    deadline_ts: float | None = None,
-    check_purity: bool = True,
-    arabic_fields: tuple[str, ...] | None = None,
-    allow_truncation_raise: bool = True,
+    static_prefix: str,
+    user_content: str,
+    schema_type: Type[BaseModel],
+    temperature: float,
+    max_tokens: Optional[int],
+    estimated_tokens: int,
 ) -> dict[str, Any]:
     """
-    Executes a structured JSON call across configured free-tier AI providers with:
-    - Per-bucket concurrency lock (max 1 in-flight call per bucket)
-    - Groq live header proactive steering & RPM/RPD state machine
-    - Gemini/Cloudflare accurate RPM vs RPD / 401 / 404 classification
-    - Prompt-caching prefix stability
-    - Resilient JSON parsing & schema validation
-    - Arabic purity guard
-
-    Returns dict:
-        data, provider_id, provider_label, model, model_tag, key_fp, latency_s, failover_notes
+    Calls OpenAI-compatible Chat Completions (Groq, Cloudflare, Cohere, Mistral, OpenRouter, Custom).
+    Places static instructions + schema + article brief/micro-glossary in 'system' for prompt caching
+    (Failure Mitigation #4), and retries once without response_format on HTTP 400 json_validate_failed (#5).
     """
-    _ensure_snapshot()
-    is_admin = (str(task_role or "").strip().lower() == "admin")
-    excl_set = {_normalize_model_name(x) for x in (exclude_models or []) if x}
-    excl_set.update(str(x).strip() for x in (exclude_models or []) if x)
+    bucket_key = (provider_id, cred["key_fp"], model_name)
+    url, headers, default_cap = _get_openai_compat_endpoint(provider_id, cred)
+    eff_max_tokens = int(max_tokens or default_cap)
+    if provider_id == PROVIDER_CLOUDFLARE:
+        eff_max_tokens = min(eff_max_tokens, PROVIDER_MAX_TOKENS[PROVIDER_CLOUDFLARE])
 
-    provider_order = _get_provider_order(task_role=task_role, pinned_provider=pinned_provider)
+    schema_spec = _get_compact_schema_spec(schema_type)
+    sys_parts = [p.strip() for p in (system_instruction, schema_spec, static_prefix) if p and p.strip()]
+    system_message = "\n\n".join(sys_parts)
+
+    messages = [
+        {"role": "system", "content": system_message},
+        {"role": "user", "content": user_content},
+    ]
+
+    use_json_mode = True
+    last_resp_text = ""
+
+    for json_attempt in range(2):
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": eff_max_tokens,
+        }
+        if use_json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT_SECONDS)
+        retry_hdr_s = _apply_proactive_rate_headers(bucket_key, dict(resp.headers), estimated_tokens, resp.status_code)
+
+        if resp.status_code == 200:
+            body = resp.json()
+            choices = body.get("choices") or []
+            if not choices:
+                raise ValueError(f"Empty choices returned by {provider_id}/{model_name}.")
+            choice0 = choices[0]
+            finish_reason = str(choice0.get("finish_reason") or "").lower()
+            content = str((choice0.get("message") or {}).get("content") or "")
+            if finish_reason in ("length", "max_tokens"):
+                raise TruncatedOutputError(
+                    f"{provider_id}/{model_name} truncated output (finish_reason={finish_reason})",
+                    model_label=format_model_label(provider_id, model_name),
+                    raw_preview=content[:200],
+                )
+            return _extract_and_validate_json(content, schema_type)
+
+        last_resp_text = (resp.text or "")[:500]
+        low_body = last_resp_text.lower()
+
+        # Single automatic retry without response_format if provider rejected JSON mode (Mitigation #5)
+        if (
+            resp.status_code == 400
+            and use_json_mode
+            and json_attempt == 0
+            and any(k in low_body for k in _JSON_MODE_UNSUPPORTED_KEYWORDS)
+        ):
+            use_json_mode = False
+            continue
+
+        err = RuntimeError(f"HTTP {resp.status_code}: {last_resp_text}")
+        setattr(err, "status_code", resp.status_code)
+        setattr(err, "retry_after_s", retry_hdr_s)
+        raise err
+
+    raise RuntimeError(f"Unexpected failure calling {provider_id}/{model_name}: {last_resp_text}")
+
+
+# ==========================================
+# 9. BUCKET CANDIDATE BUILDER & CONCURRENCY SEMAPHORE
+# ==========================================
+def _build_candidate_buckets(
+    provider_order: list[str],
+    is_admin: bool = False,
+    exclude_model_signature: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Harvests ALL independent (provider, key_fp, model) buckets across configured providers.
+    Interleaves keys before descending model tiers so 2 Gemini keys distribute load evenly,
+    and rotates starting key cursor per provider.
+    """
+    candidates: list[dict[str, Any]] = []
+    deferred_same_brain: list[dict[str, Any]] = []
+    excl_sig = str(exclude_model_signature or "").strip().lower()
+
+    for pid in provider_order:
+        creds = _get_provider_credentials(pid)
+        if not creds:
+            continue
+        models = discover_provider_models(pid, is_admin=(is_admin and pid == PROVIDER_GEMINI), force_refresh=False)
+        if not models:
+            continue
+
+        # Round-robin start offset across keys for this provider
+        with _STATE_LOCK:
+            cur = _PROVIDER_CURSOR.get(pid, 0)
+            _PROVIDER_CURSOR[pid] = (cur + 1) % max(len(creds), 1)
+        rotated_creds = creds[cur:] + creds[:cur]
+
+        for model_name in models:
+            for cred in rotated_creds:
+                entry = {
+                    "provider_id": pid,
+                    "cred": cred,
+                    "model_name": model_name,
+                    "bucket_key": (pid, cred["key_fp"], model_name),
+                    "signature": _model_family_signature(pid, model_name),
+                }
+                if excl_sig and entry["signature"] == excl_sig:
+                    deferred_same_brain.append(entry)
+                else:
+                    candidates.append(entry)
+
+    # Keep same-brain candidate ONLY as absolute last resort if every other brain is unavailable
+    candidates.extend(deferred_same_brain)
+    return candidates
+
+
+def _try_acquire_bucket(bucket_key: tuple[str, str, str]) -> str:
+    """
+    Atomically checks bucket readiness and acquires the 1-in-flight concurrency lock (#3).
+    Returns 'ACQUIRED', 'BUSY', or current non-ready state string.
+    """
+    now = time.time()
+    pid, kfp, _ = bucket_key
+    with _STATE_LOCK:
+        # Check key-level AUTH_INVALID first
+        for (p_i, k_i, _), st_i in _BUCKET_STATES.items():
+            if p_i == pid and k_i == kfp and st_i.get("state") == STATE_AUTH_INVALID:
+                return STATE_AUTH_INVALID
+
+        b_st = _ensure_bucket_state_locked(bucket_key)
+        state = _refresh_bucket_expiry_locked(b_st, now)
+        if state != STATE_READY:
+            return state
+        if b_st.get("in_flight"):
+            return "BUSY"
+        b_st["in_flight"] = True
+        return "ACQUIRED"
+
+
+def _release_bucket(bucket_key: tuple[str, str, str]) -> None:
+    with _STATE_LOCK:
+        b_st = _BUCKET_STATES.get(bucket_key)
+        if b_st is not None:
+            b_st["in_flight"] = False
+
+
+def _estimate_prompt_tokens(system_instruction: str, static_prefix: str, user_content: str) -> int:
+    total_chars = len(system_instruction or "") + len(static_prefix or "") + len(user_content or "")
+    # Conservative token estimate (~3 chars/token for mixed English/Arabic + output buffer)
+    return max(600, int(total_chars / 2.8) + 600)
+
+
+# ==========================================
+# 10. UNIFIED STRUCTURED CALL ROUTER
+# ==========================================
+def call_structured_ai(
+    role: str,
+    schema_type: Type[BaseModel],
+    system_instruction: str,
+    user_content: str,
+    static_prefix: str = "",
+    temperature: float = 0.1,
+    is_admin: bool = False,
+    pinned_provider: str = "",
+    exclude_model_signature: str = "",
+    enforce_arabic_purity: bool = True,
+    max_hops: int = 8,
+    max_wall_seconds: float = 95.0,
+    error_sink: Optional[list[str]] = None,
+    failover_sink: Optional[list[str]] = None,
+) -> tuple[dict[str, Any], str, str]:
+    """
+    Unified multi-provider structured-JSON router.
+    Returns (parsed_dict, model_label, model_signature).
+    Raises:
+      - TruncatedOutputError immediately on MAX_TOKENS / finish_reason=='length'
+      - AllProvidersExhaustedError when all enabled buckets are exhausted or wall-clock cap hits
+    """
+    provider_order = _get_provider_order_for_role(role, pinned_provider=pinned_provider)
     if not provider_order:
         raise AllProvidersExhaustedError(
-            "لا توجد مزوّدات ذكاء اصطناعي مفعّلة في Streamlit Secrets.",
-            shortest_cooldown_s=0,
+            "لا يوجد أي مزود ذكاء اصطناعي مفعّل في Streamlit Secrets.",
+            shortest_cooldown_sec=0,
+            errors=["No AI providers configured."],
         )
 
-    wall_deadline = deadline_ts if deadline_ts is not None else (time.time() + DEFAULT_CALL_WALL_CLOCK_SECONDS)
-    attempted_buckets: set[str] = set()
-    failover_notes: list[str] = []
-    last_err = ""
-    hops = 0
-    busy_wait_deadline = min(wall_deadline, time.time() + 12.0)
+    t_start = time.time()
+    est_tokens = _estimate_prompt_tokens(system_instruction, static_prefix, user_content)
+    tried_buckets: set[tuple[str, str, str]] = set()
+    refreshed_providers: set[str] = set()
+    local_errors: list[str] = []
+    hops_used = 0
+    initial_provider = provider_order[0]
 
-    while hops < max_hops and time.time() < wall_deadline:
-        candidates, busy_exists = _build_candidate_list(
-            provider_order=provider_order,
+    while hops_used < max_hops and (time.time() - t_start) < max_wall_seconds:
+        candidates = _build_candidate_buckets(
+            provider_order,
             is_admin=is_admin,
-            exclude_models=excl_set,
-            attempted_buckets=attempted_buckets,
+            exclude_model_signature=exclude_model_signature,
         )
-
         if not candidates:
-            if busy_exists and time.time() < busy_wait_deadline:
-                time.sleep(0.5)
-                continue
             break
 
-        acquired = None
+        chosen = None
+        saw_busy_ready = False
         for cand in candidates:
-            pid, api_key, model_name, cfg = cand
-            k_fp = _key_fingerprint(api_key)
-            if _try_acquire_bucket(pid, k_fp, model_name):
-                acquired = (pid, api_key, k_fp, model_name, cfg)
+            bk = cand["bucket_key"]
+            if bk in tried_buckets:
+                continue
+            status = _try_acquire_bucket(bk)
+            if status == "ACQUIRED":
+                chosen = cand
+                break
+            if status == "BUSY":
+                saw_busy_ready = True
+
+        if chosen is None:
+            if saw_busy_ready:
+                # Wait briefly for an in-flight bucket on another thread to release
+                poll_start = time.time()
+                while (
+                    (time.time() - poll_start) < BUCKET_LOCK_POLL_MAX_SECONDS
+                    and (time.time() - t_start) < max_wall_seconds
+                ):
+                    time.sleep(BUCKET_LOCK_POLL_STEP_SECONDS)
+                    for cand in candidates:
+                        bk = cand["bucket_key"]
+                        if bk in tried_buckets:
+                            continue
+                        if _try_acquire_bucket(bk) == "ACQUIRED":
+                            chosen = cand
+                            break
+                    if chosen is not None:
+                        break
+            if chosen is None:
                 break
 
-        if acquired is None:
-            if time.time() < busy_wait_deadline:
-                time.sleep(0.4)
-                continue
-            break
+        bk = chosen["bucket_key"]
+        pid = chosen["provider_id"]
+        model_name = chosen["model_name"]
+        cred = chosen["cred"]
+        label = format_model_label(pid, model_name)
+        tried_buckets.add(bk)
+        hops_used += 1
+        call_t0 = time.time()
 
-        pid, api_key, k_fp, model_name, cfg = acquired
-        bid = _bucket_id(pid, k_fp, model_name)
-        attempted_buckets.add(bid)
-        hops += 1
-        m_tag = format_model_tag(pid, model_name)
-        max_toks = int(cfg.get("max_tokens") or 4096)
-
-        # Conservative estimate for Groq TPM header steering
-        est_prompt_toks = _estimate_tokens(system_instruction) + _estimate_tokens(cacheable_prefix) + _estimate_tokens(user_prompt)
-        est_needed_toks = min(6500, max(1200, int(est_prompt_toks * 2.2) + 350))
-
-        t0 = time.time()
         try:
-            if cfg["kind"] == "gemini":
-                raw_text, resp_headers = _invoke_gemini_raw(
-                    api_key=api_key,
+            if pid == PROVIDER_GEMINI:
+                parsed = _invoke_gemini_bucket(
+                    cred=cred,
                     model_name=model_name,
                     system_instruction=system_instruction,
-                    cacheable_prefix=cacheable_prefix,
-                    user_prompt=user_prompt,
+                    static_prefix=static_prefix,
+                    user_content=user_content,
                     schema_type=schema_type,
                     temperature=temperature,
-                    max_output_tokens=max_toks,
+                    max_tokens=PROVIDER_MAX_TOKENS[PROVIDER_GEMINI],
                 )
             else:
-                raw_text, resp_headers = _invoke_openai_compat_raw(
-                    cfg=cfg,
-                    api_key=api_key,
+                parsed = _invoke_openai_compat_bucket(
+                    provider_id=pid,
+                    cred=cred,
                     model_name=model_name,
                     system_instruction=system_instruction,
-                    cacheable_prefix=cacheable_prefix,
-                    user_prompt=user_prompt,
+                    static_prefix=static_prefix,
+                    user_content=user_content,
                     schema_type=schema_type,
                     temperature=temperature,
-                    max_tokens=max_toks,
-                    use_json_mode=True,
+                    max_tokens=None,
+                    estimated_tokens=est_tokens,
                 )
 
-            if resp_headers:
-                _record_bucket_proactive_headers(pid, k_fp, model_name, resp_headers, est_needed_toks)
+            if enforce_arabic_purity:
+                pure_ok, pure_reason = check_arabic_purity(parsed)
+                if not pure_ok:
+                    raise ArabicPurityError(f"{label} purity rejected: {pure_reason}", reason=pure_reason)
 
-            validated_data = _parse_and_validate_json(raw_text, schema_type)
+            _record_bucket_success(bk, time.time() - call_t0)
 
-            if check_purity:
-                purity_issues = _inspect_payload_purity(validated_data, arabic_fields=arabic_fields)
-                if purity_issues:
-                    raise PurityViolationError(f"Purity check failed ({', '.join(purity_issues)})")
+            if failover_sink is not None and pid != initial_provider:
+                note = f"تم التحويل التلقائي إلى {label}"
+                if note not in failover_sink:
+                    failover_sink.append(note)
 
-            latency = time.time() - t0
-            _record_bucket_success(pid, k_fp, model_name, latency)
-            return {
-                "data": validated_data,
-                "provider_id": pid,
-                "provider_label": cfg["display_name"],
-                "model": model_name,
-                "model_tag": m_tag,
-                "key_fp": k_fp,
-                "latency_s": round(latency, 2),
-                "failover_notes": failover_notes,
-            }
+            return parsed, label, chosen["signature"]
 
-        except TruncatedOutputError as exc:
-            last_err = sanitize_error_message(exc)
-            _record_bucket_generic_fail(pid, k_fp, model_name, last_err, kind="truncation")
-            if allow_truncation_raise:
-                raise
-            failover_notes.append(f"{m_tag}: output truncated")
+        except TruncatedOutputError:
+            _record_truncation_split(pid, model_name)
+            raise
 
-        except PurityViolationError as exc:
-            last_err = sanitize_error_message(exc)
-            _record_bucket_generic_fail(pid, k_fp, model_name, last_err, kind="purity")
-            failover_notes.append(f"{m_tag}: purity guard -> failover")
-
-        except SchemaValidationError as exc:
-            last_err = sanitize_error_message(exc)
-            _record_bucket_generic_fail(pid, k_fp, model_name, last_err, kind="schema")
-            failover_notes.append(f"{m_tag}: JSON validation failed -> failover")
+        except ArabicPurityError as pe:
+            err_text = str(pe)
+            _record_purity_reject(pid, err_text)
+            local_errors.append(err_text)
+            if error_sink is not None:
+                error_sink.append(err_text)
 
         except Exception as exc:
+            err_str = str(exc)
             status_code = getattr(exc, "status_code", None)
-            resp_headers = getattr(exc, "response_headers", None)
-            raw_err = getattr(exc, "raw_error_text", None) or str(exc)
-            err_low = raw_err.lower()
-            clean_err = sanitize_error_message(raw_err)
-            last_err = f"{m_tag}: {clean_err}"
+            retry_after_s = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+            formatted_err = f"{label}: {err_str}"
+            local_errors.append(formatted_err)
+            if error_sink is not None:
+                error_sink.append(formatted_err)
 
-            is_model_missing = (
-                status_code == 404
-                or any(kw in err_low for kw in _MODEL_UNAVAILABLE_KEYWORDS)
-            )
-            is_auth_err = (
-                status_code == 401
-                or (
-                    status_code == 403
-                    and not is_model_missing
-                    and ("model" not in err_low or "api key" in err_low or "unauth" in err_low)
-                )
-                or (not is_model_missing and any(kw in err_low for kw in _AUTH_INVALID_KEYWORDS))
-            )
-            is_rate_or_quota = (
-                status_code == 429
-                or "429" in err_low
-                or "resource_exhausted" in err_low
-                or "rate limit" in err_low
-                or "rate_limit" in err_low
-                or "too many requests" in err_low
-                or ("quota" in err_low and not is_model_missing)
-                or (pid == "cloudflare" and any(kw in err_low for kw in _CF_NEURON_KEYWORDS))
-            )
-            is_transient = (
-                status_code in (500, 502, 503, 504)
-                or any(kw in err_low for kw in _RPM_OR_TRANSIENT_KEYWORDS)
-            )
-
-            if is_auth_err:
-                _mark_key_auth_invalid(pid, k_fp, clean_err)
-                failover_notes.append(f"{cfg['display_name']} key #{k_fp}: invalid key disabled")
-            elif is_model_missing:
-                _quarantine_model(pid, model_name, MODEL_QUARANTINE_TTL_SECONDS, clean_err)
-                _maybe_force_refresh_discovery(pid, is_admin=is_admin)
-                failover_notes.append(f"{m_tag}: quarantined (unavailable)")
-            elif is_rate_or_quota:
-                _record_bucket_rate_limit(pid, k_fp, model_name, raw_err, headers=resp_headers)
-                failover_notes.append(f"{m_tag}: cooldown (429/quota) -> failover")
-            elif is_transient:
-                _record_bucket_generic_fail(pid, k_fp, model_name, clean_err, kind="transient")
-                failover_notes.append(f"{m_tag}: temporary error -> failover")
+            err_kind = _classify_error(pid, status_code, err_str)
+            if err_kind == STATE_AUTH_INVALID:
+                _mark_key_auth_invalid(pid, cred["key_fp"], err_str)
+            elif err_kind == STATE_MODEL_QUARANTINED:
+                _mark_model_quarantined_all_keys(pid, model_name, err_str)
+                if pid not in refreshed_providers:
+                    refreshed_providers.add(pid)
+                    try:
+                        discover_provider_models(pid, is_admin=(is_admin and pid == PROVIDER_GEMINI), force_refresh=True)
+                    except Exception:
+                        pass
+            elif err_kind == STATE_RPD_EXHAUSTED:
+                _record_bucket_cooldown(bk, is_rpd=True, cooldown_seconds=retry_after_s, err_msg=err_str)
+            elif err_kind == STATE_RPM_COOLDOWN:
+                wait_s = retry_after_s if retry_after_s > 0 else DEFAULT_RPM_COOLDOWN_SECONDS
+                _record_bucket_cooldown(bk, is_rpd=False, cooldown_seconds=wait_s, err_msg=err_str)
             else:
-                _record_bucket_generic_fail(pid, k_fp, model_name, clean_err, kind="fail")
-                failover_notes.append(f"{m_tag}: failed -> failover")
+                # Schema / JSON parse / transient error — never quarantine on single failure
+                _record_bucket_schema_failure(bk, err_str)
+
         finally:
-            _release_in_flight(pid, k_fp, model_name)
+            _release_bucket(bk)
 
     shortest_cd = get_shortest_cooldown_seconds(provider_order)
-    if shortest_cd > 0:
-        mins, secs = divmod(shortest_cd, 60)
-        wait_ar = f"{mins} دقيقة و{secs} ثانية" if mins > 0 else f"{secs} ثانية"
-        msg = f"جميع مفاتيح ونماذج الذكاء الاصطناعي في فترة انتظار حالياً (أقرب عودة متوقعة بعد {wait_ar})."
+    if shortest_cd >= 3600:
+        hrs = round(shortest_cd / 3600.0, 1)
+        cd_text = f"حوالي {hrs} ساعة"
+    elif shortest_cd >= 60:
+        mins = max(1, int((shortest_cd + 59) // 60))
+        cd_text = f"حوالي {mins} دقيقة"
+    elif shortest_cd > 0:
+        cd_text = f"{shortest_cd} ثانية"
     else:
-        msg = "تعذّر العثور على نموذج ذكاء اصطناعي متاح حالياً."
-    if last_err:
-        msg = f"{msg} [{last_err}]"
-    raise AllProvidersExhaustedError(msg, shortest_cooldown_s=shortest_cd, last_error=last_err)
+        cd_text = "لحظات قليلة"
+
+    summary_ar = (
+        f"⏳ جميع مزودي الذكاء الاصطناعي في فترة تهدئة أو استُنفدت حصصهم مؤقتاً "
+        f"(أقرب إعادة فتح متوقعة خلال {cd_text})."
+    )
+    raise AllProvidersExhaustedError(summary_ar, shortest_cooldown_sec=shortest_cd, errors=local_errors)
 
 
 # ==========================================
-# 13. SESSION TELEMETRY (ZERO RAW KEY EXPOSURE)
+# 11. ADMIN TELEMETRY, CAPACITY & LIVE PROVIDER TEST
 # ==========================================
-def get_provider_telemetry_snapshot() -> dict[str, Any]:
-    """Builds a live, key-redacted status snapshot for Admin Ops & AI Lab."""
-    _ensure_snapshot()
+def get_active_pool_capacity() -> dict[str, Any]:
+    """Returns active provider/key/bucket counts for Pipeline captions and thread-pool sizing."""
+    providers = get_configured_providers(include_disabled=False)
+    total_keys = 0
+    ready_buckets = 0
     now = time.time()
 
-    with _CONFIG_LOCK:
-        strategy = _ROUTING_STRATEGY
-        configs_copy = {pid: dict(cfg) for pid, cfg in _PROVIDERS_CONFIG.items()}
-        enabled_copy = dict(_ENABLED_PROVIDERS)
+    for pid in providers:
+        creds = _get_provider_credentials(pid)
+        valid_creds = [c for c in creds if not _is_key_auth_invalid(pid, c["key_fp"])]
+        total_keys += len(valid_creds)
+        models = discover_provider_models(pid, is_admin=False, force_refresh=False)
+        for m in models:
+            for c in valid_creds:
+                bk = (pid, c["key_fp"], m)
+                with _STATE_LOCK:
+                    b_st = _BUCKET_STATES.get(bk)
+                    if b_st is None or _refresh_bucket_expiry_locked(b_st, now) == STATE_READY:
+                        ready_buckets += 1
 
-    # Always show core 3 slots + any configured optional providers
-    display_order = ["gemini", "groq", "cloudflare"]
-    for pid in configs_copy:
-        if pid not in display_order:
-            display_order.append(pid)
+    return {
+        "active_providers": len(providers),
+        "provider_names": [PROVIDER_DISPLAY_NAMES.get(p, p.title()) for p in providers],
+        "total_keys": total_keys,
+        "ready_buckets": ready_buckets,
+    }
 
-    providers_out: list[dict[str, Any]] = []
-    buckets_out: list[dict[str, Any]] = []
-    total_active_keys = 0
 
-    with _BUCKET_LOCK:
-        for pid in display_order:
-            cfg = configs_copy.get(pid)
-            display_name = cfg["display_name"] if cfg else PROVIDER_DISPLAY_NAMES.get(pid, pid.title())
-            if not cfg or not cfg.get("api_keys"):
-                providers_out.append({
+def get_provider_telemetry_snapshot() -> list[dict[str, Any]]:
+    """
+    Returns clean per-provider telemetry & status for the Admin Multi-Provider Command Center.
+    NEVER includes raw API keys or tokens.
+    """
+    snap = _ensure_snapshot()
+    now = time.time()
+    all_provider_ids = list(BUILTIN_PROVIDER_ORDER) + sorted((snap.get("custom_providers") or {}).keys())
+    disabled = get_disabled_providers()
+    rows = []
+
+    for pid in all_provider_ids:
+        creds = _get_provider_credentials(pid)
+        custom_meta = (snap.get("custom_providers") or {}).get(pid)
+        label = custom_meta["label"] if custom_meta else PROVIDER_DISPLAY_NAMES.get(pid, pid.title())
+        is_configured = len(creds) > 0 and (pid != PROVIDER_GEMINI or GENAI_AVAILABLE)
+
+        if not is_configured:
+            if pid in (PROVIDER_GEMINI, PROVIDER_GROQ, PROVIDER_CLOUDFLARE):
+                rows.append({
                     "provider_id": pid,
-                    "display_name": display_name,
-                    "tier": PROVIDER_BASE_TIERS.get(pid, 2),
-                    "configured": False,
-                    "enabled": False,
-                    "status_code": "NOT_CONFIGURED",
+                    "provider_name": label,
                     "status_badge": "⚪ Not Configured",
-                    "keys_total": 0,
-                    "keys_valid": 0,
-                    "discovered_models": [],
-                    "healthy_buckets": 0,
+                    "enabled": False,
+                    "configured": False,
+                    "active_keys": 0,
+                    "models": [],
+                    "ready_buckets": 0,
                     "total_buckets": 0,
                     "success": 0,
                     "failed": 0,
                     "rpm_429": 0,
                     "rpd_exhausted": 0,
                     "truncation_splits": 0,
-                    "purity_rejects": 0,
                     "avg_latency_s": 0.0,
-                    "active_cooldown_sec": 0,
+                    "cooldown_sec": 0,
                     "last_error": "",
                 })
+            continue
+
+        models = discover_provider_models(pid, is_admin=False, force_refresh=False)
+        total_buckets = len(creds) * len(models)
+        ready_cnt = 0
+        rpm_cnt = 0
+        rpd_cnt = 0
+        auth_bad_keys = 0
+        shortest_cd = None
+
+        for c in creds:
+            if _is_key_auth_invalid(pid, c["key_fp"]):
+                auth_bad_keys += 1
                 continue
+            for m in models:
+                bk = (pid, c["key_fp"], m)
+                with _STATE_LOCK:
+                    b_st = _BUCKET_STATES.get(bk)
+                    if b_st is None:
+                        ready_cnt += 1
+                    else:
+                        st_val = _refresh_bucket_expiry_locked(b_st, now)
+                        if st_val == STATE_READY:
+                            ready_cnt += 1
+                        elif st_val == STATE_RPM_COOLDOWN:
+                            rpm_cnt += 1
+                            rem = max(1, int(float(b_st.get("cooldown_until", 0.0)) - now))
+                            shortest_cd = rem if shortest_cd is None else min(shortest_cd, rem)
+                        elif st_val == STATE_RPD_EXHAUSTED:
+                            rpd_cnt += 1
+                            rem = max(1, int(float(b_st.get("cooldown_until", 0.0)) - now))
+                            shortest_cd = rem if shortest_cd is None else min(shortest_cd, rem)
+                        elif st_val == STATE_MODEL_QUARANTINED:
+                            rem = max(1, int(float(b_st.get("cooldown_until", 0.0)) - now))
+                            shortest_cd = rem if shortest_cd is None else min(shortest_cd, rem)
 
-            is_enabled = enabled_copy.get(pid, True)
-            fps = [_key_fingerprint(k) for k in cfg["api_keys"]]
-            valid_fps = [fp for fp in fps if (pid, fp) not in _AUTH_INVALID_KEYS]
-            if is_enabled:
-                total_active_keys += len(valid_fps)
+        with _STATE_LOCK:
+            pt = dict(_ensure_provider_telemetry_locked(pid))
 
-            # Gather cached discovered models without triggering network calls inside UI render
-            disc_models: list[str] = []
-            with _DISCOVERY_LOCK:
-                for (c_pid, c_fp, _is_adm), c_val in _DISCOVERY_CACHE.items():
-                    if c_pid == pid and c_fp in fps:
-                        for m in c_val.get("models") or []:
-                            if m not in disc_models:
-                                disc_models.append(m)
-            if not disc_models:
-                disc_models = _fallback_models_for_provider(pid, is_admin=False)
+        succ = int(pt.get("success", 0))
+        avg_lat = round(float(pt.get("total_latency_s", 0.0)) / succ, 2) if succ > 0 else 0.0
+        is_enabled = pid not in disabled
 
-            p_buckets = [b for b in _BUCKETS.values() if b["provider_id"] == pid]
-            for b in p_buckets:
-                _refresh_bucket_expiry_unlocked(b, now)
+        if not is_enabled:
+            badge = "⏸️ Paused (Session)"
+        elif auth_bad_keys >= len(creds):
+            badge = "🔑 Invalid Key"
+        elif ready_cnt > 0:
+            badge = "🟢 Ready"
+        elif rpm_cnt > 0:
+            badge = "⏳ RPM Cooldown"
+        elif rpd_cnt > 0:
+            badge = "🔴 RPD Exhausted"
+        else:
+            badge = "⏳ Cooldown"
 
-            succ = sum(b["success_count"] for b in p_buckets)
-            fail = sum(b["fail_count"] for b in p_buckets)
-            rpm_429 = sum(b["rpm_429_count"] for b in p_buckets)
-            rpd_ex = sum(b["rpd_exhausted_count"] for b in p_buckets)
-            trunc = sum(b["truncation_count"] for b in p_buckets)
-            purity = sum(b["purity_reject_count"] for b in p_buckets)
-            tot_lat = sum(b["total_latency_s"] for b in p_buckets)
-            avg_lat = round(tot_lat / succ, 2) if succ > 0 else 0.0
+        rows.append({
+            "provider_id": pid,
+            "provider_name": label,
+            "status_badge": badge,
+            "enabled": is_enabled,
+            "configured": True,
+            "active_keys": max(0, len(creds) - auth_bad_keys),
+            "models": [format_model_label(pid, m).replace(f"[{label}] ", "") for m in models],
+            "ready_buckets": ready_cnt,
+            "total_buckets": total_buckets,
+            "success": succ,
+            "failed": int(pt.get("failed", 0)),
+            "rpm_429": int(pt.get("rpm_429", 0)),
+            "rpd_exhausted": int(pt.get("rpd_exhausted", 0)),
+            "truncation_splits": int(pt.get("truncation_splits", 0)),
+            "avg_latency_s": avg_lat,
+            "cooldown_sec": int(shortest_cd or 0) if ready_cnt == 0 else 0,
+            "last_error": str(pt.get("last_error", "") or ""),
+        })
 
-            healthy_cnt = 0
-            cooling_rems = []
-            has_rpd = False
-            has_rpm = False
-            last_err = ""
+    return rows
 
-            for b in p_buckets:
-                rem_s = max(0, int(b["cooldown_until"] - now)) if b["state"] in ("RPM_COOLDOWN", "RPD_EXHAUSTED", "MODEL_QUARANTINED") else 0
-                if b["state"] == "READY":
-                    healthy_cnt += 1
-                elif b["state"] == "RPM_COOLDOWN":
-                    has_rpm = True
-                    cooling_rems.append(rem_s)
-                elif b["state"] == "RPD_EXHAUSTED":
-                    has_rpd = True
-                    cooling_rems.append(rem_s)
-                if b["last_error"]:
-                    last_err = b["last_error"]
 
-                buckets_out.append({
-                    "provider_id": pid,
-                    "display_name": display_name,
-                    "key_fp": b["key_fp"],
-                    "model_name": b["model_name"],
-                    "state": b["state"],
-                    "in_flight": b["in_flight"],
-                    "cooldown_sec": rem_s,
-                    "success": b["success_count"],
-                    "failed": b["fail_count"],
-                    "rpm_429": b["rpm_429_count"],
-                    "rpd_exhausted": b["rpd_exhausted_count"],
-                    "remaining_req": b["last_remaining_req"],
-                    "remaining_tok": b["last_remaining_tok"],
-                    "last_error": b["last_error"],
-                })
+def test_single_provider_sample(
+    provider_id: str,
+    sample_en: str,
+    system_instruction: str,
+    schema_type: Type[BaseModel],
+    glossary_block: str = "None for this excerpt.",
+) -> dict[str, Any]:
+    """Runs a direct live smoke test against ONE specific provider and reports purity & latency."""
+    pid = str(provider_id or "").strip().lower()
+    t0 = time.time()
+    errs: list[str] = []
+    static_prefix = f"<glossary>\n{glossary_block}\n</glossary>"
+    user_content = f"Translate the following English block completely into natural Arabic:\n\n<source>\n{sample_en}\n</source>"
 
-            total_expected_buckets = max(len(p_buckets), len(valid_fps) * max(len(disc_models), 1))
-            untracked_healthy = max(0, len(valid_fps) * len(disc_models) - len(p_buckets)) if valid_fps else 0
-            effective_healthy = healthy_cnt + untracked_healthy
-            min_cd = min(cooling_rems) if cooling_rems else 0
-
-            if not is_enabled:
-                st_code, st_badge = "DISABLED", "⏸️ Disabled"
-            elif not valid_fps:
-                st_code, st_badge = "AUTH_INVALID", "🔑 Invalid Key"
-                if not last_err:
-                    for fp in fps:
-                        if (pid, fp) in _AUTH_INVALID_KEYS:
-                            last_err = _AUTH_INVALID_KEYS[(pid, fp)]
-                            break
-            elif effective_healthy > 0:
-                st_code, st_badge = "READY", "🟢 Ready"
-            elif has_rpm:
-                st_code, st_badge = "RPM_COOLDOWN", "⏳ RPM Cooldown"
-            elif has_rpd:
-                st_code, st_badge = "RPD_EXHAUSTED", "🔴 RPD Exhausted"
-            else:
-                st_code, st_badge = "READY", "🟢 Ready"
-
-            providers_out.append({
-                "provider_id": pid,
-                "display_name": display_name,
-                "tier": cfg["tier"],
-                "configured": True,
-                "enabled": is_enabled,
-                "status_code": st_code,
-                "status_badge": st_badge,
-                "keys_total": len(fps),
-                "keys_valid": len(valid_fps),
-                "discovered_models": disc_models,
-                "healthy_buckets": effective_healthy,
-                "total_buckets": total_expected_buckets,
-                "success": succ,
-                "failed": fail,
-                "rpm_429": rpm_429,
-                "rpd_exhausted": rpd_ex,
-                "truncation_splits": trunc,
-                "purity_rejects": purity,
-                "avg_latency_s": avg_lat,
-                "active_cooldown_sec": min_cd,
-                "last_error": last_err,
-            })
-
-    return {
-        "routing_strategy": strategy,
-        "total_configured_providers": sum(1 for p in providers_out if p["configured"]),
-        "total_active_keys": total_active_keys,
-        "shortest_cooldown_s": get_shortest_cooldown_seconds(),
-        "providers": providers_out,
-        "buckets": buckets_out,
-    }
+    try:
+        parsed, model_label, _ = call_structured_ai(
+            role="pass1",
+            schema_type=schema_type,
+            system_instruction=system_instruction,
+            static_prefix=static_prefix,
+            user_content=user_content,
+            temperature=0.1,
+            pinned_provider=pid,
+            enforce_arabic_purity=True,
+            max_hops=3,
+            max_wall_seconds=45.0,
+            error_sink=errs,
+        )
+        elapsed = round(time.time() - t0, 2)
+        ar_txt = str(parsed.get("arabic_translation", "") or "").strip()
+        pure_ok, pure_reason = check_arabic_purity(parsed)
+        return {
+            "ok": bool(ar_txt),
+            "provider_id": pid,
+            "model_label": model_label,
+            "elapsed": elapsed,
+            "arabic": ar_txt,
+            "purity_ok": pure_ok,
+            "purity_note": "Passed" if pure_ok else pure_reason,
+            "error": "" if ar_txt else "Empty Arabic output",
+        }
+    except Exception as exc:
+        elapsed = round(time.time() - t0, 2)
+        return {
+            "ok": False,
+            "provider_id": pid,
+            "model_label": format_model_label(pid, ""),
+            "elapsed": elapsed,
+            "arabic": "",
+            "purity_ok": False,
+            "purity_note": "Failed",
+            "error": errs[-1] if errs else str(exc),
+        }
