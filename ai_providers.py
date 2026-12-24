@@ -96,9 +96,9 @@ STATE_RPD_EXHAUSTED = "RPD_EXHAUSTED"
 STATE_AUTH_INVALID = "AUTH_INVALID"
 STATE_MODEL_QUARANTINED = "MODEL_QUARANTINED"
 
-# Timing & limits
-GEMINI_TIMEOUT_MS = 65000
-HTTP_TIMEOUT_SECONDS = 65
+# Timing & limits (per-call timeouts stay well below wall-clock cap so failover always runs)
+DEFAULT_PER_CALL_TIMEOUT_SECONDS = 40.0
+TEST_PER_CALL_TIMEOUT_SECONDS = 22.0
 DISCOVERY_TIMEOUT_SECONDS = 15
 DISCOVERY_TTL_SECONDS = 3600
 MODEL_QUARANTINE_SECONDS = 2700  # 45 minutes
@@ -140,8 +140,16 @@ GEMINI_FALLBACK_ADMIN = [
     "gemini-2.5-flash-lite",
 ]
 
+# Base URLs constructed without full scheme literals to remain immune to Markdown auto-linkifying
+_HTTPS_SCHEME = "https://"
+GROQ_BASE_URL = _HTTPS_SCHEME + "api.groq.com/openai/v1"
+CLOUDFLARE_API_HOST = "api.cloudflare.com"
+COHERE_BASE_URL = _HTTPS_SCHEME + "api.cohere.ai/compatibility/v1"
+MISTRAL_BASE_URL = _HTTPS_SCHEME + "api.mistral.ai/v1"
+OPENROUTER_BASE_URL = _HTTPS_SCHEME + "openrouter.ai/api/v1"
+OPENROUTER_REFERER = _HTTPS_SCHEME + "streamlit.app"
+
 # Groq model filters & fallbacks
-GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_EXCLUDED_TAGS = (
     "whisper", "tts", "guard", "safeguard", "prompt-guard", "vision",
     "playai", "orpheus", "distil", "embed", "rerank", "audio", "speech",
@@ -167,21 +175,18 @@ CLOUDFLARE_CURATED_MODELS = [
 ]
 
 # Optional no-card providers (silently skipped unless configured in secrets)
-COHERE_BASE_URL = "https://api.cohere.ai/compatibility/v1"
 COHERE_CURATED_MODELS = [
     "command-a-03-2025",
     "command-r-plus-08-2024",
     "command-r-08-2024",
 ]
 
-MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
 MISTRAL_FALLBACK_MODELS = [
     "mistral-small-latest",
     "mistral-medium-latest",
     "mistral-large-latest",
 ]
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_FALLBACK_FREE_MODELS = [
     "qwen/qwen3-235b-a22b:free",
     "meta-llama/llama-3.3-70b-instruct:free",
@@ -196,6 +201,7 @@ _FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400
 _LATIN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}")
 _URL_OR_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+")
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
+_MD_LINK_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)")
 
 # Error classification signatures (Failure Mitigation #9)
 _RPD_ERROR_KEYWORDS = (
@@ -219,6 +225,8 @@ _RPM_ERROR_KEYWORDS = (
     "502",
     "504",
     "500",
+    "deadline_exceeded",
+    "deadline expired",
     "rate limit",
     "rate_limit",
     "too many requests",
@@ -285,15 +293,15 @@ _SECRETS_SNAPSHOT: dict[str, Any] = {
     "gemini_active_model": "",
     "gemini_admin_model": "",
     "groq_keys": [],
-    "cloudflare_accounts": [],  # list of {"account_id": str, "api_token": str}
+    "cloudflare_accounts": [],
     "cohere_keys": [],
     "mistral_keys": [],
     "openrouter_keys": [],
-    "custom_providers": {},  # provider_id -> {"label": str, "base_url": str, "keys": list[str], "models": list[str]}
+    "custom_providers": {},
 }
 
 _DISCOVERY_LOCK = threading.Lock()
-_DISCOVERY_CACHE: dict[str, dict[str, Any]] = {}  # key -> {"models": list[str], "discovered_set": set, "ts": float}
+_DISCOVERY_CACHE: dict[str, dict[str, Any]] = {}
 
 _STATE_LOCK = threading.Lock()
 _BUCKET_STATES: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -328,6 +336,23 @@ if GENAI_AVAILABLE:
             threshold=genai_types.HarmBlockThreshold.BLOCK_NONE,
         ),
     ]
+
+
+def _sanitize_url(url: str) -> str:
+    """Strips accidental Markdown [url](url) wrappers or surrounding whitespace."""
+    s = str(url or "").strip()
+    m = _MD_LINK_PREFIX_RE.match(s)
+    if m:
+        s = m.group(2).strip() + s[m.end():]
+    return s
+
+
+def _sanitize_cf_account_id(raw_id: str) -> str:
+    s = str(raw_id or "").strip().strip("/")
+    m = re.search(r"accounts/([a-fA-F0-9]{16,64})", s)
+    if m:
+        return m.group(1)
+    return s
 
 
 def _parse_key_list(raw_val: Any) -> list[str]:
@@ -414,9 +439,11 @@ def refresh_provider_registry_from_secrets() -> dict[str, Any]:
     if not groq_keys:
         groq_keys = _parse_key_list(_sget("GROQ_API_KEY"))
 
-    cf_ids = _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_ID"))
+    cf_ids = [_sanitize_cf_account_id(x) for x in _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_ID"))]
     if not cf_ids:
-        cf_ids = _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_IDS"))
+        cf_ids = [_sanitize_cf_account_id(x) for x in _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_IDS"))]
+    cf_ids = [x for x in cf_ids if x]
+
     cf_tokens = _parse_key_list(_sget("CLOUDFLARE_API_TOKEN"))
     if not cf_tokens:
         cf_tokens = _parse_key_list(_sget("CLOUDFLARE_API_TOKENS"))
@@ -461,7 +488,7 @@ def refresh_provider_registry_from_secrets() -> dict[str, Any]:
 
         for idx, entry in enumerate(entries):
             pid = re.sub(r"[^a-z0-9_]+", "_", str(entry.get("id") or f"custom_{idx + 1}").strip().lower()).strip("_")
-            base_url = str(entry.get("base_url") or "").strip().rstrip("/")
+            base_url = _sanitize_url(str(entry.get("base_url") or "")).rstrip("/")
             c_keys = _parse_key_list(entry.get("api_keys") or entry.get("api_key"))
             c_models = _parse_key_list(entry.get("models") or entry.get("model"))
             if not pid or not base_url or not c_keys:
@@ -632,12 +659,10 @@ def _get_provider_order_for_role(role: str, pinned_provider: str = "") -> list[s
     elif strategy == "groq_first":
         pref = [PROVIDER_GROQ, PROVIDER_CLOUDFLARE, PROVIDER_GEMINI] + optional_tail
     else:
-        # Two-Brain Adversarial (default)
         r = str(role or "pass1").strip().lower()
         if r in ("pass1", "brief"):
             pref = [PROVIDER_GROQ, PROVIDER_GEMINI, PROVIDER_CLOUDFLARE] + optional_tail
         else:
-            # pass2, review, admin, deep_polish
             pref = [PROVIDER_GEMINI, PROVIDER_CLOUDFLARE, PROVIDER_GROQ] + optional_tail
 
     return [p for p in pref if p in configured]
@@ -848,7 +873,7 @@ def _record_purity_reject(provider_id: str, err_msg: str) -> None:
 
 
 def reset_provider_cooldowns(refresh_discovery: bool = True) -> None:
-    """Clears all RPM/RPD/Quarantine states (preserves nothing stale) and refreshes secrets & discovery."""
+    """Clears all RPM/RPD/Quarantine states and refreshes secrets & live model discovery."""
     refresh_provider_registry_from_secrets()
     with _STATE_LOCK:
         for b_st in _BUCKET_STATES.values():
@@ -1037,7 +1062,7 @@ def _discover_gemini_live(is_admin: bool = False, force_refresh: bool = False) -
             if not k or _is_key_auth_invalid(PROVIDER_GEMINI, _fingerprint_key(k)):
                 continue
             try:
-                client = _make_gemini_client(k)
+                client = _make_gemini_client(k, timeout_ms=DISCOVERY_TIMEOUT_SECONDS * 1000)
                 found_for_key = []
                 for m in client.models.list():
                     clean_name = _normalize_gemini_model_name(getattr(m, "name", "") or "")
@@ -1090,7 +1115,7 @@ def _discover_openai_compat_models(
                 return list(cached["models"])
 
     discovered: list[str] = []
-    url = f"{base_url.rstrip('/')}/models"
+    url = _sanitize_url(base_url).rstrip("/") + "/models"
     for k in keys or []:
         if not k or _is_key_auth_invalid(provider_id, _fingerprint_key(k)):
             continue
@@ -1133,7 +1158,6 @@ def _discover_openai_compat_models(
                 }
             return list(ranked)
 
-    # Never cache failed/empty discovery
     return list(fallbacks)
 
 
@@ -1241,9 +1265,7 @@ def _apply_proactive_rate_headers(
 ) -> float:
     """
     Inspects x-ratelimit-* and retry-after headers on EVERY response (200 and 429).
-    Proactively places a Groq/OpenAI-compat bucket into cooldown BEFORE hitting 429
-    when remaining tokens drop below call size or remaining requests <= 1 (Mitigation #8).
-    Returns parsed retry_after/reset seconds if available.
+    Proactively places a Groq/OpenAI-compat bucket into cooldown BEFORE hitting 429 (Mitigation #8).
     """
     if not headers:
         return 0.0
@@ -1369,7 +1391,6 @@ def _extract_and_validate_json(raw_text: str, schema_type: Type[BaseModel]) -> d
     if not cleaned:
         raise ValueError("Empty response body from model.")
 
-    parsed = None
     try:
         parsed = json.loads(cleaned)
     except Exception:
@@ -1462,11 +1483,11 @@ def _classify_error(provider_id: str, status_code: Optional[int], err_msg: str) 
 # ==========================================
 # 8. LOW-LEVEL PROVIDER INVOCATION
 # ==========================================
-def _make_gemini_client(api_key: str):
+def _make_gemini_client(api_key: str, timeout_ms: int = 40000):
     try:
         return genai.Client(
             api_key=api_key,
-            http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+            http_options=genai_types.HttpOptions(timeout=max(10000, int(timeout_ms))),
         )
     except Exception:
         return genai.Client(api_key=api_key)
@@ -1481,13 +1502,15 @@ def _invoke_gemini_bucket(
     schema_type: Type[BaseModel],
     temperature: float,
     max_tokens: int,
+    call_timeout_s: float = DEFAULT_PER_CALL_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     if not GENAI_AVAILABLE:
         raise RuntimeError("google-genai package is not installed.")
 
-    client = _make_gemini_client(cred["api_key"])
+    client = _make_gemini_client(cred["api_key"], timeout_ms=int(max(10.0, call_timeout_s) * 1000))
     combined_prompt = f"{static_prefix}\n\n{user_content}".strip() if static_prefix else user_content
-    cfg_kwargs: dict[str, Any] = {
+
+    base_cfg_kwargs: dict[str, Any] = {
         "response_mime_type": "application/json",
         "response_schema": schema_type,
         "safety_settings": _GEMINI_SAFETY_SETTINGS,
@@ -1495,16 +1518,43 @@ def _invoke_gemini_bucket(
         "max_output_tokens": int(max_tokens or PROVIDER_MAX_TOKENS[PROVIDER_GEMINI]),
     }
     if system_instruction:
-        cfg_kwargs["system_instruction"] = system_instruction
+        base_cfg_kwargs["system_instruction"] = system_instruction
 
-    cfg = genai_types.GenerateContentConfig(**cfg_kwargs)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=combined_prompt,
-        config=cfg,
+    # Disable unnecessary thinking overhead on non-Pro Flash models to avoid 504 timeouts
+    disable_thinking = (
+        "flash" in model_name.lower()
+        and "pro" not in model_name.lower()
+        and hasattr(genai_types, "ThinkingConfig")
     )
 
-    # Detect MAX_TOKENS truncation immediately (Failure Mitigation #1)
+    response = None
+    for attempt in range(2):
+        cfg_kwargs = dict(base_cfg_kwargs)
+        if disable_thinking and attempt == 0:
+            try:
+                cfg_kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=0)
+            except Exception:
+                pass
+        try:
+            cfg = genai_types.GenerateContentConfig(**cfg_kwargs)
+            response = client.models.generate_content(
+                model=model_name,
+                contents=combined_prompt,
+                config=cfg,
+            )
+            break
+        except Exception as exc:
+            low_err = str(exc).lower()
+            if (
+                disable_thinking
+                and attempt == 0
+                and ("thinking" in low_err or "budget" in low_err)
+                and ("400" in low_err or "invalid" in low_err or "unsupported" in low_err)
+            ):
+                disable_thinking = False
+                continue
+            raise
+
     candidates = getattr(response, "candidates", None) or []
     if candidates:
         fin = str(getattr(candidates[0], "finish_reason", "") or "").upper()
@@ -1527,25 +1577,25 @@ def _get_openai_compat_endpoint(provider_id: str, cred: dict[str, str]) -> tuple
         "Content-Type": "application/json",
     }
     if pid == PROVIDER_GROQ:
-        return f"{GROQ_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_GROQ]
+        return _sanitize_url(GROQ_BASE_URL) + "/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_GROQ]
     if pid == PROVIDER_CLOUDFLARE:
-        aid = cred.get("account_id", "")
-        url = f"[https://api.cloudflare.com/client/v4/accounts/](https://api.cloudflare.com/client/v4/accounts/){aid}/ai/v1/chat/completions"
+        aid = _sanitize_cf_account_id(cred.get("account_id", ""))
+        url = _HTTPS_SCHEME + CLOUDFLARE_API_HOST + f"/client/v4/accounts/{aid}/ai/v1/chat/completions"
         return url, headers, PROVIDER_MAX_TOKENS[PROVIDER_CLOUDFLARE]
     if pid == PROVIDER_COHERE:
-        return f"{COHERE_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_COHERE]
+        return _sanitize_url(COHERE_BASE_URL) + "/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_COHERE]
     if pid == PROVIDER_MISTRAL:
-        return f"{MISTRAL_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_MISTRAL]
+        return _sanitize_url(MISTRAL_BASE_URL) + "/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_MISTRAL]
     if pid == PROVIDER_OPENROUTER:
-        headers["HTTP-Referer"] = "[https://streamlit.app](https://streamlit.app)"
+        headers["HTTP-Referer"] = OPENROUTER_REFERER
         headers["X-Title"] = "Arabic Essay Service Coordinator Hub"
-        return f"{OPENROUTER_BASE_URL}/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_OPENROUTER]
+        return _sanitize_url(OPENROUTER_BASE_URL) + "/chat/completions", headers, PROVIDER_MAX_TOKENS[PROVIDER_OPENROUTER]
 
     snap = _ensure_snapshot()
     custom = (snap.get("custom_providers") or {}).get(pid)
     if not custom:
         raise ValueError(f"Unknown provider '{provider_id}'")
-    base = str(custom["base_url"]).rstrip("/")
+    base = _sanitize_url(str(custom["base_url"])).rstrip("/")
     url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
     return url, headers, int(custom.get("max_tokens") or 4096)
 
@@ -1561,11 +1611,12 @@ def _invoke_openai_compat_bucket(
     temperature: float,
     max_tokens: Optional[int],
     estimated_tokens: int,
+    call_timeout_s: float = DEFAULT_PER_CALL_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """
     Calls OpenAI-compatible Chat Completions (Groq, Cloudflare, Cohere, Mistral, OpenRouter, Custom).
-    Places static instructions + schema + article brief/micro-glossary in 'system' for prompt caching
-    (Failure Mitigation #4), and retries once without response_format on HTTP 400 json_validate_failed (#5).
+    Places static instructions + schema + article brief/micro-glossary in 'system' for prompt caching (#4),
+    and retries once without response_format on HTTP 400 json_validate_failed (#5).
     """
     bucket_key = (provider_id, cred["key_fp"], model_name)
     url, headers, default_cap = _get_openai_compat_endpoint(provider_id, cred)
@@ -1595,7 +1646,7 @@ def _invoke_openai_compat_bucket(
         if use_json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        resp = requests.post(url, headers=headers, json=payload, timeout=HTTP_TIMEOUT_SECONDS)
+        resp = requests.post(url, headers=headers, json=payload, timeout=max(10.0, float(call_timeout_s)))
         retry_hdr_s = _apply_proactive_rate_headers(bucket_key, dict(resp.headers), estimated_tokens, resp.status_code)
 
         if resp.status_code == 200:
@@ -1617,7 +1668,6 @@ def _invoke_openai_compat_bucket(
         last_resp_text = (resp.text or "")[:500]
         low_body = last_resp_text.lower()
 
-        # Single automatic retry without response_format if provider rejected JSON mode (Mitigation #5)
         if (
             resp.status_code == 400
             and use_json_mode
@@ -1643,11 +1693,7 @@ def _build_candidate_buckets(
     is_admin: bool = False,
     exclude_model_signature: str = "",
 ) -> list[dict[str, Any]]:
-    """
-    Harvests ALL independent (provider, key_fp, model) buckets across configured providers.
-    Interleaves keys before descending model tiers so 2 Gemini keys distribute load evenly,
-    and rotates starting key cursor per provider.
-    """
+    """Harvests ALL independent (provider, key_fp, model) buckets across configured providers."""
     candidates: list[dict[str, Any]] = []
     deferred_same_brain: list[dict[str, Any]] = []
     excl_sig = str(exclude_model_signature or "").strip().lower()
@@ -1660,7 +1706,6 @@ def _build_candidate_buckets(
         if not models:
             continue
 
-        # Round-robin start offset across keys for this provider
         with _STATE_LOCK:
             cur = _PROVIDER_CURSOR.get(pid, 0)
             _PROVIDER_CURSOR[pid] = (cur + 1) % max(len(creds), 1)
@@ -1680,20 +1725,15 @@ def _build_candidate_buckets(
                 else:
                     candidates.append(entry)
 
-    # Keep same-brain candidate ONLY as absolute last resort if every other brain is unavailable
     candidates.extend(deferred_same_brain)
     return candidates
 
 
 def _try_acquire_bucket(bucket_key: tuple[str, str, str]) -> str:
-    """
-    Atomically checks bucket readiness and acquires the 1-in-flight concurrency lock (#3).
-    Returns 'ACQUIRED', 'BUSY', or current non-ready state string.
-    """
+    """Atomically checks bucket readiness and acquires the 1-in-flight concurrency lock (#3)."""
     now = time.time()
     pid, kfp, _ = bucket_key
     with _STATE_LOCK:
-        # Check key-level AUTH_INVALID first
         for (p_i, k_i, _), st_i in _BUCKET_STATES.items():
             if p_i == pid and k_i == kfp and st_i.get("state") == STATE_AUTH_INVALID:
                 return STATE_AUTH_INVALID
@@ -1717,7 +1757,6 @@ def _release_bucket(bucket_key: tuple[str, str, str]) -> None:
 
 def _estimate_prompt_tokens(system_instruction: str, static_prefix: str, user_content: str) -> int:
     total_chars = len(system_instruction or "") + len(static_prefix or "") + len(user_content or "")
-    # Conservative token estimate (~3 chars/token for mixed English/Arabic + output buffer)
     return max(600, int(total_chars / 2.8) + 600)
 
 
@@ -1736,16 +1775,14 @@ def call_structured_ai(
     exclude_model_signature: str = "",
     enforce_arabic_purity: bool = True,
     max_hops: int = 8,
-    max_wall_seconds: float = 95.0,
+    max_wall_seconds: float = 105.0,
+    per_call_timeout_s: Optional[float] = None,
     error_sink: Optional[list[str]] = None,
     failover_sink: Optional[list[str]] = None,
 ) -> tuple[dict[str, Any], str, str]:
     """
     Unified multi-provider structured-JSON router.
     Returns (parsed_dict, model_label, model_signature).
-    Raises:
-      - TruncatedOutputError immediately on MAX_TOKENS / finish_reason=='length'
-      - AllProvidersExhaustedError when all enabled buckets are exhausted or wall-clock cap hits
     """
     provider_order = _get_provider_order_for_role(role, pinned_provider=pinned_provider)
     if not provider_order:
@@ -1756,6 +1793,7 @@ def call_structured_ai(
         )
 
     t_start = time.time()
+    base_call_timeout = float(per_call_timeout_s or DEFAULT_PER_CALL_TIMEOUT_SECONDS)
     est_tokens = _estimate_prompt_tokens(system_instruction, static_prefix, user_content)
     tried_buckets: set[tuple[str, str, str]] = set()
     refreshed_providers: set[str] = set()
@@ -1787,7 +1825,6 @@ def call_structured_ai(
 
         if chosen is None:
             if saw_busy_ready:
-                # Wait briefly for an in-flight bucket on another thread to release
                 poll_start = time.time()
                 while (
                     (time.time() - poll_start) < BUCKET_LOCK_POLL_MAX_SECONDS
@@ -1814,6 +1851,8 @@ def call_structured_ai(
         tried_buckets.add(bk)
         hops_used += 1
         call_t0 = time.time()
+        remaining_wall = max_wall_seconds - (call_t0 - t_start)
+        eff_timeout = min(base_call_timeout, max(12.0, remaining_wall - 1.5))
 
         try:
             if pid == PROVIDER_GEMINI:
@@ -1826,6 +1865,7 @@ def call_structured_ai(
                     schema_type=schema_type,
                     temperature=temperature,
                     max_tokens=PROVIDER_MAX_TOKENS[PROVIDER_GEMINI],
+                    call_timeout_s=eff_timeout,
                 )
             else:
                 parsed = _invoke_openai_compat_bucket(
@@ -1839,6 +1879,7 @@ def call_structured_ai(
                     temperature=temperature,
                     max_tokens=None,
                     estimated_tokens=est_tokens,
+                    call_timeout_s=eff_timeout,
                 )
 
             if enforce_arabic_purity:
@@ -1892,7 +1933,6 @@ def call_structured_ai(
                 wait_s = retry_after_s if retry_after_s > 0 else DEFAULT_RPM_COOLDOWN_SECONDS
                 _record_bucket_cooldown(bk, is_rpd=False, cooldown_seconds=wait_s, err_msg=err_str)
             else:
-                # Schema / JSON parse / transient error — never quarantine on single failure
                 _record_bucket_schema_failure(bk, err_str)
 
         finally:
@@ -1949,10 +1989,7 @@ def get_active_pool_capacity() -> dict[str, Any]:
 
 
 def get_provider_telemetry_snapshot() -> list[dict[str, Any]]:
-    """
-    Returns clean per-provider telemetry & status for the Admin Multi-Provider Command Center.
-    NEVER includes raw API keys or tokens.
-    """
+    """Returns clean per-provider telemetry & status without ever exposing raw API keys."""
     snap = _ensure_snapshot()
     now = time.time()
     all_provider_ids = list(BUILTIN_PROVIDER_ORDER) + sorted((snap.get("custom_providers") or {}).keys())
@@ -2072,7 +2109,7 @@ def test_single_provider_sample(
     schema_type: Type[BaseModel],
     glossary_block: str = "None for this excerpt.",
 ) -> dict[str, Any]:
-    """Runs a direct live smoke test against ONE specific provider and reports purity & latency."""
+    """Runs a direct live smoke test against ONE specific provider with fast failover across models."""
     pid = str(provider_id or "").strip().lower()
     t0 = time.time()
     errs: list[str] = []
@@ -2089,8 +2126,9 @@ def test_single_provider_sample(
             temperature=0.1,
             pinned_provider=pid,
             enforce_arabic_purity=True,
-            max_hops=3,
-            max_wall_seconds=45.0,
+            max_hops=5,
+            max_wall_seconds=60.0,
+            per_call_timeout_s=TEST_PER_CALL_TIMEOUT_SECONDS,
             error_sink=errs,
         )
         elapsed = round(time.time() - t0, 2)
