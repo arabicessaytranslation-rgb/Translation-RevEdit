@@ -24,6 +24,7 @@ from services import (
     analyze_doc_structure,
     assign_task_to_sheet,
     clear_all_caches,
+    extract_article_number,
     extract_id_from_url,
     extract_text_from_drive,
     fetch_assignments,
@@ -34,6 +35,7 @@ from services import (
     list_drive_docs,
     list_drive_folders,
     list_drive_word_files,
+    natural_sort_key,
     parse_sheet_date,
     proxy_deploy_to_gas,
     send_bulk_system_emails,
@@ -71,6 +73,68 @@ _CLEAN_PDF_OPTIONS = {
     "on": "🧹 مفعّل دائماً (دمج الأسطر المكسورة)",
     "off": "⛔ معطّل (النص كما هو)",
 }
+
+_MATRIX_SORT_OPTIONS = {
+    "number": "🔢 رقم المقالة (1 ➔ N)",
+    "urgency": "🚨 الأكثر إلحاحاً أولاً",
+    "stage": "📊 حسب المرحلة",
+}
+
+
+def _article_sort_key(doc_name: str):
+    """Places numbered articles (1, 2, ..., 10) in exact numeric order ahead of unnumbered files."""
+    num = extract_article_number(doc_name)
+    if num is not None:
+        return (0, num, natural_sort_key(doc_name))
+    return (1, 0, natural_sort_key(doc_name))
+
+
+def _matrix_task_sort_key(task_entry, sort_mode: str, today_dt):
+    _, t = task_entry
+    art_key = _article_sort_key(t.get("doc_name", ""))
+    if sort_mode == "number":
+        return art_key
+
+    cur_status = t.get("status", "")
+    cur_phase = get_phase_from_status(cur_status)
+
+    if sort_mode == "stage":
+        if cur_phase == "Translation":
+            stage_rank = 0
+        elif cur_phase == "Review":
+            stage_rank = 1
+        elif cur_status == STATUS_REC_PENDING:
+            stage_rank = 2
+        elif cur_phase == "Recording":
+            stage_rank = 3
+        elif cur_status == STATUS_REC_COMPLETED:
+            stage_rank = 4
+        else:
+            stage_rank = 5
+        return (stage_rank, art_key)
+
+    # Urgency sort: overdue & pending recorder first, then soonest active deadline, ready-to-deploy last
+    if cur_status == STATUS_REC_COMPLETED:
+        return (3, 9999, art_key)
+
+    due_str = ""
+    if cur_phase == "Translation":
+        due_str = t.get("t_due", "")
+    elif cur_phase == "Review":
+        due_str = t.get("r_due", "")
+    elif cur_phase == "Recording":
+        due_str = t.get("rec_due", "")
+
+    due_dt = parse_sheet_date(due_str)
+    diff_days = (due_dt - today_dt).days if due_dt is not None else 9999
+
+    if cur_status == STATUS_REC_PENDING:
+        return (0, min(diff_days, 0), art_key)
+    if diff_days < 0:
+        return (0, diff_days, art_key)
+    if diff_days <= 1:
+        return (1, diff_days, art_key)
+    return (2, diff_days, art_key)
 
 
 @st.cache_data(ttl=180)
@@ -134,7 +198,10 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                             "ويُحافظ على تنسيق الجداول والعناوين."
                         )
 
-                    docs = list_drive_docs(parent_id=month_id)
+                    docs = sorted(
+                        list_drive_docs(parent_id=month_id),
+                        key=lambda d: _article_sort_key(d.get("name", "")),
+                    )
                     existing_tasks = fetch_assignments()
                     existing_ids = {t.get("doc_id") for t in existing_tasks}
                     new_docs = [d for d in docs if d["id"] not in existing_ids]
@@ -206,7 +273,10 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                         keep_dispatch_open=True,
                                     )
 
-                        valid_docs = [d for d in new_docs if d["id"] not in trash_ids]
+                        valid_docs = sorted(
+                            [d for d in new_docs if d["id"] not in trash_ids],
+                            key=lambda d: _article_sort_key(d.get("name", "")),
+                        )
 
                         if valid_docs:
                             st.divider()
@@ -491,6 +561,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                                 except Exception:
                                                     doc_stats.append({"id": d["id"], "name": d["name"], "wc": 500})
 
+                                            # Sort longest-first strictly for fair greedy load balancing
                                             doc_stats.sort(key=lambda x: x["wc"], reverse=True)
                                             today = datetime.today().date()
                                             total_days = max(4, (sub_date - today).days)
@@ -527,6 +598,9 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                                     "s_rec_due": s_rec_due,
                                                 })
 
+                                            # Restore natural 1 -> N Drive order before staging preview & Sheet write
+                                            proposed_tasks.sort(key=lambda pt: _article_sort_key(pt.get("doc_name", "")))
+
                                             st.session_state["staging_proposal"] = {
                                                 "month_id": month_id,
                                                 "tasks": proposed_tasks,
@@ -550,7 +624,11 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                             for e, wc in proposal["loads_r"].items():
                                 st.write(f"- {format_vol_label(e, vols)}: {wc} words")
 
-                        for pt in proposal["tasks"]:
+                        ordered_proposal_tasks = sorted(
+                            proposal["tasks"],
+                            key=lambda pt: _article_sort_key(pt.get("doc_name", "")),
+                        )
+                        for pt in ordered_proposal_tasks:
                             t_disp = format_vol_label(pt["translator"], vols) if pt["translator"] else "🤖 AI Bypass"
                             st.caption(
                                 f"📄 **{pt['doc_name']}** ({pt['wc']} words) ➔ T: {t_disp} | R: {format_vol_label(pt['reviewer'], vols)}"
@@ -568,10 +646,14 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                             st.session_state["auto_dispatch_open"] = False
 
                             if active_proposal:
+                                ordered_to_commit = sorted(
+                                    active_proposal["tasks"],
+                                    key=lambda pt: _article_sort_key(pt.get("doc_name", "")),
+                                )
                                 with st.spinner("Committing assignments and sending emails..."):
                                     emails_to_send = []
                                     dispatched_details = []
-                                    for pt in active_proposal["tasks"]:
+                                    for pt in ordered_to_commit:
                                         assign_task_to_sheet(
                                             pt["doc_id"],
                                             pt["doc_name"],
@@ -623,7 +705,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                     trigger_result_modal(
                                         level="warning",
                                         title="📋 تقرير التوزيع التلقائي",
-                                        summary=f"✅ تم توزيع {len(active_proposal['tasks'])} مقالة ({sent_cnt} إيميل) مع تنبيه بريدي.",
+                                        summary=f"✅ تم توزيع {len(ordered_to_commit)} مقالة ({sent_cnt} إيميل) مع تنبيه بريدي.",
                                         details=dispatched_details + [f"⚠️ **تنبيه البريد:** {err}" for err in mail_errs],
                                         keep_dispatch_open=False,
                                     )
@@ -631,7 +713,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                     trigger_result_modal(
                                         level="success",
                                         title="✅ تم التوزيع التلقائي بنجاح",
-                                        summary=f"✅ تم توزيع {len(active_proposal['tasks'])} مقالة وإرسال {sent_cnt} إيميل بنجاح!",
+                                        summary=f"✅ تم توزيع {len(ordered_to_commit)} مقالة وإرسال {sent_cnt} إيميل بنجاح!",
                                         details=dispatched_details,
                                         keep_dispatch_open=False,
                                     )
@@ -648,11 +730,14 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
             st.error(f"Google Drive Error: {e}")
 
     # ---------------------------------------------------------
-    # 2. DEPLOYMENT DESK
+    # 2. DEPLOYMENT DESK (NATURAL 1 -> N ORDER)
     # ---------------------------------------------------------
     live_tasks = fetch_assignments()
     active_tasks = [t for t in live_tasks if t.get("status") != STATUS_SUBMITTED]
-    ready_tasks = [t for t in live_tasks if t.get("status") == STATUS_REC_COMPLETED]
+    ready_tasks = sorted(
+        [t for t in live_tasks if t.get("status") == STATUS_REC_COMPLETED],
+        key=lambda t: _article_sort_key(t.get("doc_name", "")),
+    )
     needs_action_tasks = [
         t for t in active_tasks if is_task_overdue(t) or t.get("status") == STATUS_REC_PENDING
     ]
@@ -879,7 +964,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
         unsafe_allow_html=True,
     )
 
-    cf1, cf2 = st.columns([3, 1.5])
+    cf1, cf_sort, cf2 = st.columns([2.6, 1.4, 1.4])
     quick_filter = cf1.radio(
         "عرض حسب الأولوية:",
         [
@@ -891,6 +976,15 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
         horizontal=True,
         label_visibility="collapsed",
         key="pipeline_quick_filter",
+    )
+    sort_keys = list(_MATRIX_SORT_OPTIONS.keys())
+    matrix_sort_mode = cf_sort.selectbox(
+        "ترتيب المقالات:",
+        options=sort_keys,
+        index=0,
+        format_func=lambda k: _MATRIX_SORT_OPTIONS[k],
+        label_visibility="collapsed",
+        key="pipeline_sort_mode",
     )
     srch = cf2.text_input(
         "🔍 بحث:",
@@ -920,6 +1014,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
         + ["SKIP_AUDIO"]
     )
 
+    today_dt = datetime.today().date()
     filtered_tasks = []
     for t_idx, t in enumerate(active_tasks):
         overdue = is_task_overdue(t)
@@ -949,7 +1044,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
         st.info("لا توجد مقالات مطابقة لهذا الفلتر.")
         return
 
-    today_dt = datetime.today().date()
+    filtered_tasks.sort(key=lambda entry: _matrix_task_sort_key(entry, matrix_sort_mode, today_dt))
     now_ts = time.time()
 
     with st.form("pipeline_matrix_form", border=False):
@@ -1021,6 +1116,9 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
             if doc_id_counts.get(d_id, 0) > 1:
                 pills_html += f"<span class='mx-pill' style='background:rgba(245,158,11,0.28);color:#FDE68A;'>⚠️ صف مكرر #{row_num}</span>"
 
+            art_num = extract_article_number(t.get("doc_name", ""))
+            badge_label = f"المقالة {art_num}" if art_num is not None else f"مقالة #{disp_num}"
+
             with st.container(border=True):
                 h_stage, h_title, h_lbl = st.columns([2.6, 5.2, 1.0])
                 stage_options = ADMIN_STAGES if cur_status in ADMIN_STAGES else [cur_status] + ADMIN_STAGES
@@ -1041,7 +1139,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                     unsafe_allow_html=True,
                 )
                 h_lbl.markdown(
-                    f"<div class='mx-article-num' style='background:{accent_color};'>المقالة {disp_num}</div>",
+                    f"<div class='mx-article-num' style='background:{accent_color};'>{badge_label}</div>",
                     unsafe_allow_html=True,
                 )
 
