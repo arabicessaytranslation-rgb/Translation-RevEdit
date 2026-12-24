@@ -6,6 +6,10 @@ from ai_engine import (
     deep_polish_admin_segments,
     translate_admin_adhoc_text,
 )
+from ai_providers import (
+    get_provider_telemetry_snapshot,
+    refresh_provider_registry_from_secrets,
+)
 
 
 def _clear_admin_translator_state():
@@ -14,21 +18,35 @@ def _clear_admin_translator_state():
     st.session_state["admin_tr_context_hint"] = ""
 
 
+def _build_provider_selector_options() -> dict[str, str]:
+    """Builds provider dropdown options from currently configured & enabled providers."""
+    options = {"auto": "🤖 Auto — Two-Brain Best Quality (موصى به)"}
+    telemetry = get_provider_telemetry_snapshot()
+    for row in telemetry:
+        if row.get("configured") and row.get("enabled", True):
+            pid = row["provider_id"]
+            label = row["provider_name"]
+            badge = row.get("status_badge", "")
+            options[pid] = f"🎯 {label} فقط ({badge})"
+    return options
+
+
 def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
-    """Strictly Admin-only highest-accuracy paragraph & article translator."""
+    """Strictly Admin-only highest-accuracy paragraph & article translator with provider selection."""
     if not is_admin or st.session_state.get("user_role") != "admin":
         st.error("⛔ هذه الأداة مخصصة للإدارة فقط.")
         return
 
+    refresh_provider_registry_from_secrets()
     glossary_pairs = glossary_pairs or []
 
     st.subheader("🌐 مترجم الإدارة الفوري (أعلى دقة)")
     st.caption(
-        "ترجمة فورية لأي فقرة أو مقال كامل بأولوية نماذج Pro + المراجعة الآلية المزدوجة (2-Pass) "
-        "+ فحص القاموس تلقائياً دون أي تعديل على Google Drive أو جداول المهام."
+        "ترجمة فورية لأي فقرة أو مقال كامل عبر مسار Two-Brain (أو تثبيت أي مزود نشط للمقارنة) "
+        "+ المراجعة الآلية المزدوجة (2-Pass) + تنقيح Pass 3 الأدبي + فحص القاموس دون لمس Drive أو Sheets."
     )
 
-    c1, c2 = st.columns(2)
+    c1, c2, c3 = st.columns([1.2, 1.4, 1.4])
     gender_options = {
         "تلقائي (حسب النص)": "auto",
         "مذكر (Male)": "male",
@@ -42,6 +60,8 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
         "إعلان أو رسالة رسمية للفريق": "Formal Fellowship Announcement (clear, courteous, structured Arabic)",
         "مقال عام (فصيح وسلس)": "General High-Quality Literary Arabic (accurate, natural, idiomatic)",
     }
+    provider_options = _build_provider_selector_options()
+    provider_keys = list(provider_options.keys())
 
     with c1:
         gender_label = st.selectbox(
@@ -54,6 +74,17 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
             "أسلوب ونبرة الترجمة",
             options=list(tone_options.keys()),
             key="admin_tr_tone",
+        )
+    with c3:
+        saved_prov = st.session_state.get("admin_tr_provider", "auto")
+        if saved_prov not in provider_keys:
+            saved_prov = "auto"
+        selected_provider = st.selectbox(
+            "مزود الذكاء الاصطناعي",
+            options=provider_keys,
+            index=provider_keys.index(saved_prov),
+            format_func=lambda k: provider_options[k],
+            key="admin_tr_provider",
         )
 
     context_hint = st.text_input(
@@ -71,7 +102,7 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
         )
     with t2:
         use_pro = st.checkbox(
-            "أولوية نماذج Pro (أعلى دقة)",
+            "أولوية نماذج Gemini Pro (عند استخدام Gemini)",
             value=True,
             key="admin_tr_use_pro",
         )
@@ -141,6 +172,7 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
                 use_pro_models=use_pro,
                 auto_polish=use_two_pass,
                 on_batch_done=_on_progress,
+                provider_choice=selected_provider,
             )
             prog_bar.empty()
             st.session_state["admin_tr_result"] = res
@@ -162,6 +194,7 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
             manual_brief=prev_res.get("manual_brief", ""),
             use_pro_models=use_pro,
             on_batch_done=_on_polish_progress,
+            provider_choice=selected_provider,
         )
         prog_bar.empty()
         if isinstance(pol_res, dict) and pol_res.get("ok"):
@@ -184,9 +217,11 @@ def render_admin_best_translator_tab(glossary_pairs, is_admin: bool = False):
             st.divider()
             badge = " • ✨ Pass 3 (تنقيح أدبي)" if res.get("deep_polished") else ""
             st.markdown(
-                f"**النموذج المستخدم:** `{res.get('model_used', 'unknown')}` | "
+                f"**المزود والنموذج المستخدم:** `{res.get('model_used', 'unknown')}` | "
                 f"**الزمن:** `{res.get('elapsed', 0)} ثانية`{badge}"
             )
+            if res.get("failover_notes"):
+                st.caption("🔀 " + " | ".join(res["failover_notes"]))
 
             safe_html = html_lib.escape(res.get("arabic_text", "")).replace("\n", "<br>")
             st.markdown(
