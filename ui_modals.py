@@ -10,13 +10,17 @@ import streamlit as st
 
 from ai_engine import (
     diagnose_alignment,
-    get_api_key_list,
-    get_filtered_live_models,
     import_existing_drive_translation,
     retry_incomplete_segments,
     run_reviewer_ai_pipeline,
     run_translator_ai_pipeline,
     summarize_segments,
+)
+from ai_providers import (
+    get_active_pool_capacity,
+    get_shortest_cooldown_seconds,
+    has_any_active_ai_provider,
+    refresh_provider_registry_from_secrets,
 )
 from services import (
     STATUS_REC_ASSIGNED,
@@ -86,6 +90,27 @@ def _blocks_have_arabic_drive(blocks) -> bool:
                     if re.search(r"[\u0600-\u06FF]", str(cell or "")):
                         return True
     return False
+
+
+def _is_model_attribution(label: str) -> bool:
+    """Distinguishes real '[Provider] model' labels from Arabic status messages."""
+    s = str(label or "").strip()
+    if not s:
+        return False
+    if s.startswith("[") or "➔" in s or s == "Imported from Drive":
+        return True
+    return not bool(re.search(r"[\u0600-\u06FF]", s))
+
+
+def _format_cooldown_hint() -> str:
+    cd = get_shortest_cooldown_seconds()
+    if cd <= 0:
+        return ""
+    if cd >= 3600:
+        return f"⏳ **أقرب إعادة فتح متوقعة للحصص:** حوالي {round(cd / 3600.0, 1)} ساعة"
+    if cd >= 60:
+        return f"⏳ **أقرب إعادة فتح متوقعة للحصص:** حوالي {max(1, (cd + 59) // 60)} دقيقة"
+    return f"⏳ **أقرب إعادة فتح متوقعة للحصص:** {cd} ثانية"
 
 
 def _refresh_workspace_widget_keys(file_id: str, app_mode: str, segments: list):
@@ -167,21 +192,23 @@ def start_live_operation(
 # 3. LIVE OPERATION EXECUTORS (RUN-ONCE INSIDE DIALOG)
 # ==========================================
 def _execute_ai_batch_pretranslate(payload: dict) -> dict:
+    # Main-thread secrets snapshot before spawning any worker threads (Mitigation #11)
+    refresh_provider_registry_from_secrets()
+
     pending_items = payload.get("pending_items") or []
     glossary_pairs = payload.get("glossary_pairs") or []
-    active_keys = get_api_key_list()
     t0 = time.time()
 
-    if not active_keys:
+    if not has_any_active_ai_provider():
         return {
             "ok": False,
             "level": "error",
-            "headline": "❌ لا توجد مفاتيح GEMINI_API_KEYS مفعّلة في Streamlit Secrets.",
+            "headline": "❌ لا يوجد أي مزود ذكاء اصطناعي مفعّل في Streamlit Secrets (Gemini / Groq / Cloudflare).",
             "details": [],
             "elapsed": 0,
         }
 
-    models_list = get_filtered_live_models()
+    pool_cap = get_active_pool_capacity()
     prog = st.progress(0.0, text="⏳ جاري التهيئة وفحص المقالات...")
     live_info = st.empty()
 
@@ -191,8 +218,13 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
     failed_read = []
     completed_docs = []
     partial_articles = []
-    used_models = set()
+    used_models = []
+    failover_notes = []
     last_err = ""
+
+    def _add_model(m_lbl: str):
+        if _is_model_attribution(m_lbl) and m_lbl not in used_models:
+            used_models.append(m_lbl)
 
     with st.status("⚡ جاري تنفيذ الترجمة المسبقة الجماعية...", expanded=True) as status_box:
         total_pending = max(len(pending_items), 1)
@@ -231,13 +263,13 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                     st.write(f"⚠️ تعذّرت قراءة **{d_name}** من Drive.")
                     continue
                 prefs = get_doc_format_prefs(d_id)
-                clean_pdf = prefs.get("clean_pdf_breaks", "off")
+                clean_pdf = prefs.get("clean_pdf_breaks", "auto")
                 paras = apply_doc_profile_to_blocks(
                     raw_paras,
                     prefs.get("doc_profile", "auto"),
                     clean_pdf_breaks=clean_pdf,
                 )
-                if clean_pdf == "on" and len(paras) < len(raw_paras):
+                if clean_pdf in ("auto", "on") and len(paras) < len(raw_paras):
                     st.write(
                         f"🧹 تم دمج الأسطر المكسورة (PDF) لـ **{d_name}**: "
                         f"`{len(raw_paras)}` ➔ `{len(paras)}` عنصر."
@@ -263,45 +295,45 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                     })
 
         if work_queue:
-            max_w = min(len(active_keys), len(work_queue))
+            prov_names = " + ".join(pool_cap.get("provider_names") or []) or "AI"
+            max_w = min(max(pool_cap.get("total_keys", 1), 1), 3, len(work_queue))
             st.write(
                 f"🚀 **المرحلة 2:** ترجمة {len(work_queue)} مقالة بالتوازي عبر {max_w} مسار "
-                f"(النماذج الحية: `{', '.join(models_list[:3])}`)..."
+                f"(المزودون النشطون: `{prov_names}` — {pool_cap.get('ready_buckets', 0)} قناة جاهزة)..."
             )
-            key_pool = queue.Queue()
-            for k in active_keys:
-                key_pool.put(k)
             event_queue = queue.Queue()
 
-            # Thread-safe worker: NEVER calls st.* or accesses st.session_state
+            # Thread-safe worker: NEVER calls st.* or accesses st.session_state or st.secrets
             def _article_worker(job):
-                my_key = key_pool.get()
                 errs = []
+                fovers = []
                 d_name_local = job["doc_name"]
-                try:
-                    if job["kind"] == "retry":
-                        segs = retry_incomplete_segments(
-                            job["segments"],
-                            "Translator Mode",
-                            glossary_pairs,
-                            models=models_list,
-                            api_key=my_key,
-                            on_step_done=lambda c, t, m: event_queue.put((d_name_local, c, t, m)),
-                            error_sink=errs,
-                        )
-                        m_used = models_list[0] if models_list else ""
-                    else:
-                        segs, m_used = run_translator_ai_pipeline(
-                            job["paras"],
-                            glossary_pairs,
-                            models=models_list,
-                            pinned_api_key=my_key,
-                            on_batch_done=lambda c, t, m: event_queue.put((d_name_local, c, t, m)),
-                            error_sink=errs,
-                        )
-                    return job["doc_id"], d_name_local, segs, m_used, errs
-                finally:
-                    key_pool.put(my_key)
+                if job["kind"] == "retry":
+                    last_m = [""]
+
+                    def _on_step(c, t, m):
+                        if m:
+                            last_m[0] = m
+                        event_queue.put((d_name_local, c, t, m))
+
+                    segs = retry_incomplete_segments(
+                        job["segments"],
+                        "Translator Mode",
+                        glossary_pairs,
+                        on_step_done=_on_step,
+                        error_sink=errs,
+                        failover_sink=fovers,
+                    )
+                    m_used = last_m[0]
+                else:
+                    segs, m_used = run_translator_ai_pipeline(
+                        job["paras"],
+                        glossary_pairs,
+                        on_batch_done=lambda c, t, m: event_queue.put((d_name_local, c, t, m)),
+                        error_sink=errs,
+                        failover_sink=fovers,
+                    )
+                return job["doc_id"], d_name_local, segs, m_used, errs, fovers
 
             done_jobs = 0
             total_jobs = len(work_queue)
@@ -311,6 +343,8 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                     while not event_queue.empty():
                         try:
                             b_doc, b_cur, b_tot, b_mod = event_queue.get_nowait()
+                            if b_mod:
+                                _add_model(b_mod)
                             elapsed_now = format_elapsed_ar(time.time() - t0)
                             live_info.info(
                                 f"⚡ **المقالة الحالية:** {b_doc}  |  "
@@ -326,7 +360,7 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                         job_meta = pending_futs.pop(fut)
                         done_jobs += 1
                         try:
-                            d_id, d_name, segs, m_used, errs = fut.result()
+                            d_id, d_name, segs, m_used, errs, fovers = fut.result()
                         except Exception as exc:
                             partial_articles.append(f"{job_meta['doc_name']} (خطأ تقني)")
                             last_err = str(exc)
@@ -335,7 +369,10 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                             continue
 
                         if m_used:
-                            used_models.add(m_used)
+                            _add_model(m_used)
+                        for fn in fovers:
+                            if fn not in failover_notes:
+                                failover_notes.append(fn)
                         if errs:
                             last_err = errs[-1]
 
@@ -353,7 +390,7 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
                                     )
                             if st_tag == "ready":
                                 completed_docs.append(f"{d_name} ({t_cnt} فقرة)")
-                                st.write(f"✅ اكتملت وحُفظت: **{d_name}** ({t_cnt} فقرة)")
+                                st.write(f"✅ اكتملت وحُفظت: **{d_name}** ({t_cnt} فقرة) — `{m_used or '—'}`")
                             else:
                                 partial_articles.append(f"{d_name} ({d_cnt}/{t_cnt})")
                                 st.write(f"⚠️ ترجمة ناقصة لـ **{d_name}** ({d_cnt}/{t_cnt} فقرة)")
@@ -379,8 +416,10 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
     elapsed = int(time.time() - t0)
     details = [
         f"⏱️ **الزمن الإجمالي:** {format_elapsed_ar(elapsed)}",
-        f"🤖 **النماذج المستخدمة:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزودون والنماذج المستخدمة:** `{', '.join(used_models) if used_models else '—'}`",
     ]
+    if failover_notes:
+        details.append("🔀 **التبديل التلقائي بين المزودين:** " + " | ".join(failover_notes[:3]))
     if completed_docs:
         details.append(f"✅ **المكتمل بالكامل ({len(completed_docs)}):** " + " ، ".join(completed_docs))
     if imported_docs:
@@ -393,6 +432,9 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
         details.append(f"❌ **تعذّرت قراءته ({len(failed_read)}):** " + " ، ".join(failed_read))
     if last_err and (partial_articles or failed_read):
         details.append(f"🛠️ **آخر رسالة خطأ تقني:** `{last_err}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if partial_articles or skipped_locked or failed_read:
         level = "warning"
@@ -414,10 +456,19 @@ def _execute_ai_batch_pretranslate(payload: dict) -> dict:
 
 
 def _execute_ai_single_pretranslate(payload: dict) -> dict:
+    refresh_provider_registry_from_secrets()
     d_id = payload["doc_id"]
     d_name = payload["doc_name"]
     glossary_pairs = payload.get("glossary_pairs") or []
     t0 = time.time()
+
+    if not has_any_active_ai_provider():
+        return {
+            "ok": False,
+            "level": "error",
+            "headline": "❌ لا يوجد أي مزود ذكاء اصطناعي مفعّل في Streamlit Secrets.",
+            "details": [],
+        }
 
     prog = st.progress(0.05, text=f"🔍 فحص قفل المقالة: {d_name}...")
     live_info = st.empty()
@@ -450,23 +501,24 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
             }
 
         prefs = get_doc_format_prefs(d_id)
-        clean_pdf = prefs.get("clean_pdf_breaks", "off")
+        clean_pdf = prefs.get("clean_pdf_breaks", "auto")
         paras = apply_doc_profile_to_blocks(
             raw_paras,
             prefs.get("doc_profile", "auto"),
             clean_pdf_breaks=clean_pdf,
         )
-        if clean_pdf == "on" and len(paras) < len(raw_paras):
+        if clean_pdf in ("auto", "on") and len(paras) < len(raw_paras):
             pdf_clean_note = f"🧹 **تنظيف أسطر PDF:** تم دمج الأسطر المكسورة (`{len(raw_paras)}` ➔ `{len(paras)}` عنصر)."
             st.write(pdf_clean_note)
 
-        st.write(f"🤖 بدء الترجمة المزدوجة (2-Pass) لـ {len(paras)} عنصر...")
+        st.write(f"🤖 بدء الترجمة المزدوجة (2-Pass Two-Brain) لـ {len(paras)} عنصر...")
         errs = []
-        used_models = set()
+        failovers = []
+        used_models = []
 
         def _on_batch(cur, tot, m):
-            if m:
-                used_models.add(m)
+            if _is_model_attribution(m) and m not in used_models:
+                used_models.append(m)
             ratio = 0.15 + 0.75 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             prog.progress(min(ratio, 0.90), text=f"⚡ {d_name} — المرحلة {cur}/{tot} ({elapsed_now})")
@@ -476,10 +528,14 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
             )
 
         results, m_used = run_translator_ai_pipeline(
-            paras, glossary_pairs, on_batch_done=_on_batch, error_sink=errs
+            paras,
+            glossary_pairs,
+            on_batch_done=_on_batch,
+            error_sink=errs,
+            failover_sink=failovers,
         )
-        if m_used:
-            used_models.add(m_used)
+        if _is_model_attribution(m_used) and m_used not in used_models:
+            used_models.append(m_used)
 
         prog.progress(0.95, text="💾 حفظ المسودة في Google Sheets...")
         st.write("💾 حفظ المسودة المترجمة في قاعدة البيانات...")
@@ -510,13 +566,18 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
     details = [
         f"📄 **المقالة:** {d_name}",
         f"📊 **الفقرات المكتملة:** {d_cnt} من {t_cnt}",
-        f"🤖 **النموذج:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزود والنموذج:** `{m_used or (', '.join(used_models) if used_models else '—')}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
     if pdf_clean_note:
         details.insert(1, pdf_clean_note)
+    if failovers:
+        details.append("🔀 **التبديل التلقائي:** " + " | ".join(failovers[:3]))
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if m_used == "Imported from Drive":
         return {
@@ -541,6 +602,7 @@ def _execute_ai_single_pretranslate(payload: dict) -> dict:
 
 
 def _execute_ai_single_retry(payload: dict) -> dict:
+    refresh_provider_registry_from_secrets()
     d_id = payload["doc_id"]
     d_name = payload["doc_name"]
     segments = list(payload.get("segments") or [])
@@ -563,12 +625,13 @@ def _execute_ai_single_retry(payload: dict) -> dict:
             }
 
         errs = []
-        used_models = set()
+        failovers = []
+        used_models = []
         st.write("🔄 إعادة ترجمة الفقرات الناقصة فقط...")
 
         def _on_step(cur, tot, m):
-            if m:
-                used_models.add(m)
+            if _is_model_attribution(m) and m not in used_models:
+                used_models.append(m)
             ratio = 0.10 + 0.80 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             prog.progress(min(ratio, 0.90), text=f"🔄 إكمال الفقرة {cur}/{tot} ({elapsed_now})")
@@ -578,7 +641,12 @@ def _execute_ai_single_retry(payload: dict) -> dict:
             )
 
         updated_segs = retry_incomplete_segments(
-            segments, "Translator Mode", glossary_pairs, on_step_done=_on_step, error_sink=errs
+            segments,
+            "Translator Mode",
+            glossary_pairs,
+            on_step_done=_on_step,
+            error_sink=errs,
+            failover_sink=failovers,
         )
 
         prog.progress(0.95, text="💾 حفظ التحديث في Google Sheets...")
@@ -609,11 +677,16 @@ def _execute_ai_single_retry(payload: dict) -> dict:
     details = [
         f"📄 **المقالة:** {d_name}",
         f"📊 **الفقرات المكتملة:** {d_cnt} من {t_cnt}",
-        f"🤖 **النماذج:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزودون والنماذج:** `{', '.join(used_models) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
+    if failovers:
+        details.append("🔀 **التبديل التلقائي:** " + " | ".join(failovers[:3]))
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if st_tag == "ready":
         return {
@@ -631,6 +704,7 @@ def _execute_ai_single_retry(payload: dict) -> dict:
 
 
 def _execute_ai_prewarm_review(payload: dict) -> dict:
+    refresh_provider_registry_from_secrets()
     d_id = payload["doc_id"]
     d_name = payload["doc_name"]
     is_part = bool(payload.get("is_part"))
@@ -656,11 +730,12 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
             }
 
         errs = []
-        used_models = set()
+        failovers = []
+        used_models = []
 
         def _on_prog(cur, tot, m):
-            if m and not any(ch in str(m) for ch in (" ", "...")):
-                used_models.add(m)
+            if _is_model_attribution(m) and m not in used_models:
+                used_models.append(m)
             ratio = 0.15 + 0.75 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             if cur == 0:
@@ -676,7 +751,12 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
         if is_part and session_segments:
             st.write("🔄 استكمال الفقرات الناقصة في مسودة التدقيق...")
             rev_results = retry_incomplete_segments(
-                list(session_segments), "Reviewer Mode", glossary_pairs, on_step_done=_on_prog, error_sink=errs
+                list(session_segments),
+                "Reviewer Mode",
+                glossary_pairs,
+                on_step_done=_on_prog,
+                error_sink=errs,
+                failover_sink=failovers,
             )
         else:
             prog.progress(0.12, text="📖 قراءة المقالة من Google Drive...")
@@ -695,7 +775,7 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
             paras = apply_doc_profile_to_blocks(
                 raw_paras,
                 prefs.get("doc_profile", "auto"),
-                clean_pdf_breaks=prefs.get("clean_pdf_breaks", "off"),
+                clean_pdf_breaks=prefs.get("clean_pdf_breaks", "auto"),
             )
 
             if _blocks_have_arabic_drive(paras):
@@ -712,6 +792,7 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
                 existing_trans_segments=existing_trans,
                 on_batch_done=_on_prog,
                 error_sink=errs,
+                failover_sink=failovers,
             )
 
         prog.progress(0.95, text="🔒 التحقق من القفل وحفظ المسودة...")
@@ -742,13 +823,18 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
     details = [
         f"📄 **المقالة:** {d_name}",
         f"📊 **الفقرات المدققة:** {d_cnt} من {t_cnt}",
-        f"🤖 **النماذج:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزودون والنماذج:** `{', '.join(used_models) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
     if align_note:
         details.insert(1, align_note)
+    if failovers:
+        details.append("🔀 **التبديل التلقائي:** " + " | ".join(failovers[:3]))
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if st_tag == "ready":
         return {
@@ -767,6 +853,7 @@ def _execute_ai_prewarm_review(payload: dict) -> dict:
 
 def _execute_workspace_initial_ai(payload: dict) -> dict:
     """Live progress popup for initial AI translation (Translator Mode) or review (Reviewer Mode)."""
+    refresh_provider_registry_from_secrets()
     file_id = payload["file_id"]
     doc_name = payload.get("doc_name", "Document")
     app_mode = payload["app_mode"]
@@ -783,7 +870,8 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
     prog = st.progress(0.05, text=f"📖 جاري قراءة المقالة من Google Drive: {doc_name}...")
     live_info = st.empty()
     errs = []
-    used_models = set()
+    failovers = []
+    used_models = []
     extra_notes = []
 
     status_title = (
@@ -809,13 +897,13 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
             }
 
         doc_prefs = get_doc_format_prefs(file_id)
-        clean_pdf = doc_prefs.get("clean_pdf_breaks", "off")
+        clean_pdf = doc_prefs.get("clean_pdf_breaks", "auto")
         paras = apply_doc_profile_to_blocks(
             raw_paras,
             doc_prefs.get("doc_profile", "auto"),
             clean_pdf_breaks=clean_pdf,
         )
-        if clean_pdf == "on" and len(paras) < len(raw_paras):
+        if clean_pdf in ("auto", "on") and len(paras) < len(raw_paras):
             note_pdf = f"🧹 **تنظيف أسطر PDF:** تم دمج الأسطر المكسورة (`{len(raw_paras)}` ➔ `{len(paras)}` عنصر)."
             extra_notes.append(note_pdf)
             st.write(note_pdf)
@@ -830,13 +918,13 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
         prog.progress(0.15, text=f"🤖 بدء المعالجة بالذكاء الاصطناعي ({len(paras)} عنصر)...")
 
         if is_translator:
-            st.write(f"🤖 تشغيل محرك الترجمة المزدوجة (2-Pass) لـ {len(paras)} عنصر...")
+            st.write(f"🤖 تشغيل محرك الترجمة المزدوجة (2-Pass Two-Brain) لـ {len(paras)} عنصر...")
         else:
             st.write(f"🤖 تشغيل محرك التدقيق الذكي ومقارنة القاموس لـ {len(paras)} عنصر...")
 
         def _on_batch(cur, tot, m):
-            if m and not any(ch in str(m) for ch in (" ", "...")):
-                used_models.add(m)
+            if _is_model_attribution(m) and m not in used_models:
+                used_models.append(m)
             ratio = 0.15 + 0.78 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             step_lbl = "المرحلة" if is_translator else "دفعة التدقيق"
@@ -859,9 +947,10 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
                 glossary_pairs,
                 on_batch_done=_on_batch,
                 error_sink=errs,
+                failover_sink=failovers,
             )
-            if m_used:
-                used_models.add(m_used)
+            if _is_model_attribution(m_used) and m_used not in used_models:
+                used_models.append(m_used)
         else:
             processed_results = run_reviewer_ai_pipeline(
                 paras,
@@ -869,6 +958,7 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
                 existing_trans_segments=pretranslated_segments,
                 on_batch_done=_on_batch,
                 error_sink=errs,
+                failover_sink=failovers,
             )
             m_used = ""
 
@@ -879,7 +969,7 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
             err_msg = (
                 errs[-1]
                 if errs
-                else "لم يتمكن محرك الذكاء الاصطناعي من تجهيز الفقرات (تحقق من مفاتيح GEMINI_API_KEYS)."
+                else "لم يتمكن محرك الذكاء الاصطناعي من تجهيز الفقرات (تحقق من إعدادات المزودين في Streamlit Secrets)."
             )
             st.session_state[fail_key] = err_msg
             prog.progress(1.0, text="❌ تعذّرت المعالجة")
@@ -922,11 +1012,16 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
         f"📄 **المقالة:** {doc_name}",
         *extra_notes,
         f"📊 **العناصر الجاهزة:** {d_cnt} من {t_cnt}",
-        f"🤖 **النماذج المستخدمة:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزودون والنماذج:** `{', '.join(used_models) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
+    if failovers:
+        details.append("🔀 **التبديل التلقائي:** " + " | ".join(failovers[:3]))
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if m_used == "Imported from Drive":
         return {
@@ -953,6 +1048,7 @@ def _execute_workspace_initial_ai(payload: dict) -> dict:
 
 def _execute_workspace_ai_retry(payload: dict) -> dict:
     """Live retry modal for Translator/Reviewer workspace, refreshing both paragraph & table widget keys."""
+    refresh_provider_registry_from_secrets()
     file_id = payload["file_id"]
     app_mode = payload["app_mode"]
     segments = list(payload.get("segments") or [])
@@ -964,12 +1060,13 @@ def _execute_workspace_ai_retry(payload: dict) -> dict:
     prog = st.progress(0.05, text="🔄 جاري فحص الفقرات والجداول الناقصة...")
     live_info = st.empty()
     errs = []
-    used_models = set()
+    failovers = []
+    used_models = []
 
     with st.status("🔄 جاري إعادة توليد العناصر الناقصة بالذكاء الاصطناعي...", expanded=True) as status_box:
         def _on_step(cur, tot, m):
-            if m:
-                used_models.add(m)
+            if _is_model_attribution(m) and m not in used_models:
+                used_models.append(m)
             ratio = 0.10 + 0.80 * (cur / max(tot, 1))
             elapsed_now = format_elapsed_ar(time.time() - t0)
             prog.progress(min(ratio, 0.90), text=f"🔄 معالجة العنصر {cur}/{tot} ({elapsed_now})")
@@ -984,6 +1081,7 @@ def _execute_workspace_ai_retry(payload: dict) -> dict:
             glossary_pairs,
             on_step_done=_on_step,
             error_sink=errs,
+            failover_sink=failovers,
         )
 
         prog.progress(0.95, text="💾 حفظ المسودة وتحديث الحقول...")
@@ -1007,11 +1105,16 @@ def _execute_workspace_ai_retry(payload: dict) -> dict:
 
     details = [
         f"📊 **العناصر المكتملة:** {d_cnt} من {t_cnt}",
-        f"🤖 **النماذج المستخدمة:** `{', '.join(sorted(used_models)) if used_models else '—'}`",
+        f"🤖 **المزودون والنماذج:** `{', '.join(used_models) if used_models else '—'}`",
         f"⏱️ **الزمن المستغرق:** {format_elapsed_ar(elapsed)}",
     ]
+    if failovers:
+        details.append("🔀 **التبديل التلقائي:** " + " | ".join(failovers[:3]))
     if errs and st_tag != "ready":
         details.append(f"🛠️ **آخر خطأ:** `{errs[-1]}`")
+        cd_hint = _format_cooldown_hint()
+        if cd_hint:
+            details.append(cd_hint)
 
     if st_tag == "ready":
         return {
