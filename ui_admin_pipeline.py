@@ -6,7 +6,11 @@ import time
 
 import streamlit as st
 
-from ai_engine import get_api_key_list
+from ai_providers import (
+    get_active_pool_capacity,
+    has_any_active_ai_provider,
+    refresh_provider_registry_from_secrets,
+)
 from services import (
     ADMIN_REFRESH_COOLDOWN_SECONDS,
     ADMIN_STAGES,
@@ -63,8 +67,9 @@ _TABLE_OUTPUT_OPTIONS = {
 }
 
 _CLEAN_PDF_OPTIONS = {
+    "auto": "🤖 تلقائي (دمج عند رصد ≥4 أسطر مكسورة)",
+    "on": "🧹 مفعّل دائماً (دمج الأسطر المكسورة)",
     "off": "⛔ معطّل (النص كما هو)",
-    "on": "🧹 مفعّل (دمج الأسطر المكسورة)",
 }
 
 
@@ -78,6 +83,7 @@ def _inspect_doc_structure_cached(doc_id: str) -> dict:
 
 
 def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossary_pairs_admin):
+    refresh_provider_registry_from_secrets()
     vols = vols or {}
     sessions_map = sessions_map or {}
     glossary_pairs_admin = glossary_pairs_admin or []
@@ -204,11 +210,13 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
 
                         if valid_docs:
                             st.divider()
-                            active_keys = get_api_key_list()
+                            pool_cap = get_active_pool_capacity()
+                            prov_list_str = " + ".join(pool_cap.get("provider_names") or []) or "لا يوجد مزود نشط"
                             st.write("### ⚡ 2. الترجمة السريعة المسبقة (قبل التوزيع)")
                             st.caption(
-                                f"تقطيع ذكي آمن + حفظ التنسيق والجداول (RTL) + مسرد مجهري ({glossary_count_admin} مصطلح) "
-                                f"+ مراجعة آلية مزدوجة (2-Pass) + توازي على {len(active_keys)} مفتاح."
+                                f"تعبئة ذكية موزونة بالكلمات + حفظ التنسيق والجداول (RTL) + مسرد مجهري ({glossary_count_admin} مصطلح) "
+                                f"+ مراجعة مزدوجة (2-Pass Two-Brain) | المزودون النشطون: {prov_list_str} "
+                                f"({pool_cap.get('total_keys', 0)} مفتاح • {pool_cap.get('ready_buckets', 0)} قناة جاهزة)."
                             )
 
                             ready_to_dispatch_docs = []
@@ -233,11 +241,11 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                 ):
                                     st.session_state["auto_dispatch_open"] = True
                                     st.session_state["staging_proposal"] = None
-                                    if not active_keys:
+                                    if not has_any_active_ai_provider():
                                         trigger_result_modal(
                                             level="error",
-                                            title="❌ مفاتيح الذكاء الاصطناعي ناقصة",
-                                            summary="لا توجد مفاتيح GEMINI_API_KEYS في Streamlit Secrets.",
+                                            title="❌ مزودو الذكاء الاصطناعي غير مفعّلين",
+                                            summary="لا يوجد أي مزود ذكاء اصطناعي مفعّل في Streamlit Secrets (Gemini / Groq / Cloudflare).",
                                             keep_dispatch_open=True,
                                         )
                                     else:
@@ -276,17 +284,17 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                 doc_prefs = get_doc_format_prefs(d_id)
                                 cur_profile = doc_prefs.get("doc_profile", "auto")
                                 cur_tbl_out = doc_prefs.get("table_output", "native_table")
-                                cur_clean_pdf = doc_prefs.get("clean_pdf_breaks", "off")
+                                cur_clean_pdf = doc_prefs.get("clean_pdf_breaks", "auto")
                                 has_broken_pdf = bool(doc_struct.get("has_broken_lines"))
+                                auto_clean_eligible = bool(doc_struct.get("auto_clean_eligible"))
 
                                 pdf_badge = ""
-                                if has_broken_pdf:
-                                    if cur_clean_pdf == "on":
-                                        pdf_badge = " &nbsp; `🧹 تنظيف PDF مفعّل`"
-                                    else:
-                                        pdf_badge = " &nbsp; `⚠️ أسطر مكسورة (PDF)`"
-                                elif cur_clean_pdf == "on":
+                                if cur_clean_pdf == "on":
                                     pdf_badge = " &nbsp; `🧹 تنظيف PDF مفعّل`"
+                                elif cur_clean_pdf == "auto" and auto_clean_eligible:
+                                    pdf_badge = " &nbsp; `🧹 تنظيف PDF تلقائي`"
+                                elif cur_clean_pdf == "off" and has_broken_pdf:
+                                    pdf_badge = " &nbsp; `⚠️ أسطر مكسورة (PDF)`"
 
                                 with st.container(border=True):
                                     p_col1, p_fmt, p_col2 = st.columns([3.5, 1.3, 1.5])
@@ -352,7 +360,11 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                             )
 
                                     # Compact Format & Broken-Line Override Popover
-                                    fmt_btn_label = "⚙️ التنسيق ⚠️" if (has_broken_pdf and cur_clean_pdf != "on") else "⚙️ التنسيق"
+                                    fmt_btn_label = (
+                                        "⚙️ التنسيق ⚠️"
+                                        if (has_broken_pdf and cur_clean_pdf == "off")
+                                        else "⚙️ التنسيق"
+                                    )
                                     with p_fmt.popover(fmt_btn_label, use_container_width=True):
                                         st.caption(
                                             f"المكتشف: {struct_badge} "
@@ -361,11 +373,23 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                                             f"{doc_struct.get('tables', 0)} جدول)"
                                         )
                                         if has_broken_pdf:
-                                            st.warning(
-                                                f"⚠️ تم رصد **{doc_struct.get('broken_lines', 0)} سطر مكسور (PDF)**.\n\n"
-                                                f"عند التفعيل ستتحول المقالة من `{doc_struct.get('total_blocks', 0)}` سطر "
-                                                f"إلى `{doc_struct.get('cleaned_block_count', 0)}` فقرة متصلة دون تعديل الملف الأصلي."
-                                            )
+                                            if cur_clean_pdf == "auto" and auto_clean_eligible:
+                                                st.info(
+                                                    f"🧹 **تنظيف PDF التلقائي نشط:** تم رصد **{doc_struct.get('broken_lines', 0)} سطر مكسور**.\n\n"
+                                                    f"ستُدمج تلقائياً من `{doc_struct.get('total_blocks', 0)}` سطر "
+                                                    f"إلى `{doc_struct.get('cleaned_block_count', 0)}` فقرة متصلة قبل الترجمة دون تعديل الملف الأصلي."
+                                                )
+                                            elif cur_clean_pdf == "on":
+                                                st.info(
+                                                    f"🧹 **تنظيف PDF مفعّل يدوياً:** ستُدمج `{doc_struct.get('total_blocks', 0)}` سطر "
+                                                    f"إلى `{doc_struct.get('cleaned_block_count', 0)}` فقرة متصلة قبل الترجمة."
+                                                )
+                                            else:
+                                                st.warning(
+                                                    f"⚠️ تم رصد **{doc_struct.get('broken_lines', 0)} سطر مكسور (PDF)**.\n\n"
+                                                    f"عند التفعيل ستتحول المقالة من `{doc_struct.get('total_blocks', 0)}` سطر "
+                                                    f"إلى `{doc_struct.get('cleaned_block_count', 0)}` فقرة متصلة دون تعديل الملف الأصلي."
+                                                )
                                             previews = doc_struct.get("broken_preview") or []
                                             if previews:
                                                 st.caption("👁️ معاينة أول الفقرات بعد الدمج:")
