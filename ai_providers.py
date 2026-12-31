@@ -126,9 +126,9 @@ GEMINI_EXCLUDED_TAGS = (
     "exp", "thinking", "legacy", "robotics", "aqa", "vision", "gemma",
     "learnlm", "computer-use", "deep-research", "-001",
 )
-_GEMINI_LEGACY_VERSION_RE = re.compile(r"(?:^|[-_])(?:1\.0|1\.5|2\.0)(?:\$|[-_])")
+_GEMINI_LEGACY_VERSION_RE = re.compile(r"(?:^|[-_])(?:1\.0|1\.5|2\.0)(?:$|[-_])")
 _GEMINI_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?")
-_DATED_VARIANT_RE = re.compile(r"(?:-\d{3,}\$|-\d{2}-\d{4}$\vert{}-\d{4}-\d{2}-\d{2}$)")
+_DATED_VARIANT_RE = re.compile(r"(?:-\d{3,}$|-\d{2}-\d{4}$|-\d{4}-\d{2}-\d{2}$)")
 
 GEMINI_FALLBACK_BULK = [
     "gemini-2.5-flash",
@@ -155,7 +155,7 @@ GROQ_EXCLUDED_TAGS = (
     "playai", "orpheus", "distil", "embed", "rerank", "audio", "speech",
     "compound", "allam", "8b-instant", "instant", "specdec", "tool-use",
 )
-_TINY_MODEL_SIZE_RE = re.compile(r"(?:^|[-_/])(?:0\.5|1|1\.5|2|3|4|7|8|9|11|12|13)b(?:\$|[-_/])", re.IGNORECASE)
+_TINY_MODEL_SIZE_RE = re.compile(r"(?:^|[-_/])(?:0\.5|1|1\.5|2|3|4|7|8|9|11|12|13)b(?:$|[-_/])", re.IGNORECASE)
 
 GROQ_FALLBACK_MODELS = [
     "qwen/qwen3-32b",
@@ -196,7 +196,7 @@ OPENROUTER_FALLBACK_FREE_MODELS = [
 
 # Purity & JSON cleanup regexes (Failure Mitigations #5 & #6)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_UNCLOSED_THINK_RE = re.compile(r"<think>.*\$", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]")
 _LATIN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}")
 _URL_OR_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+")
@@ -431,13 +431,17 @@ def refresh_provider_registry_from_secrets() -> dict[str, Any]:
         except Exception:
             return default
 
-    gemini_keys = _parse_key_list(_sget("GEMINI_API_KEYS"))
-    if not gemini_keys:
-        gemini_keys = _parse_key_list(_sget("GEMINI_API_KEY"))
+    def _collect_multi_keys(plural_name: str, singular_name: str) -> list[str]:
+        """Merges PLURAL list/csv + SINGULAR + numbered keys (e.g., GEMINI_API_KEY_2, _3) seamlessly."""
+        collected: list[str] = []
+        collected.extend(_parse_key_list(_sget(plural_name)))
+        collected.extend(_parse_key_list(_sget(singular_name)))
+        for idx in range(1, 11):
+            collected.extend(_parse_key_list(_sget(f"{singular_name}_{idx}")))
+        return list(dict.fromkeys(collected))
 
-    groq_keys = _parse_key_list(_sget("GROQ_API_KEYS"))
-    if not groq_keys:
-        groq_keys = _parse_key_list(_sget("GROQ_API_KEY"))
+    gemini_keys = _collect_multi_keys("GEMINI_API_KEYS", "GEMINI_API_KEY")
+    groq_keys = _collect_multi_keys("GROQ_API_KEYS", "GROQ_API_KEY")
 
     cf_ids = [_sanitize_cf_account_id(x) for x in _parse_key_list(_sget("CLOUDFLARE_ACCOUNT_ID"))]
     if not cf_ids:
@@ -457,9 +461,9 @@ def refresh_provider_registry_from_secrets() -> dict[str, Any]:
             for tok in cf_tokens:
                 cf_accounts.append({"account_id": cf_ids[0], "api_token": tok})
 
-    cohere_keys = _parse_key_list(_sget("COHERE_API_KEYS")) or _parse_key_list(_sget("COHERE_API_KEY"))
-    mistral_keys = _parse_key_list(_sget("MISTRAL_API_KEYS")) or _parse_key_list(_sget("MISTRAL_API_KEY"))
-    openrouter_keys = _parse_key_list(_sget("OPENROUTER_API_KEYS")) or _parse_key_list(_sget("OPENROUTER_API_KEY"))
+    cohere_keys = _collect_multi_keys("COHERE_API_KEYS", "COHERE_API_KEY")
+    mistral_keys = _collect_multi_keys("MISTRAL_API_KEYS", "MISTRAL_API_KEY")
+    openrouter_keys = _collect_multi_keys("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")
 
     custom_providers: dict[str, dict[str, Any]] = {}
     raw_custom = _sget("CUSTOM_OPENAI_PROVIDERS")
