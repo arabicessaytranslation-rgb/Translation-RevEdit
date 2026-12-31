@@ -924,6 +924,8 @@ def reset_provider_cooldowns(refresh_discovery: bool = True) -> None:
             b_st["consecutive_429"] = 0
             b_st["consecutive_schema_failures"] = 0
             b_st["last_error"] = ""
+        _PROVIDER_TELEMETRY.clear()
+        _MODEL_TELEMETRY.clear()
     if refresh_discovery:
         with _DISCOVERY_LOCK:
             _DISCOVERY_CACHE.clear()
