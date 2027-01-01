@@ -1846,8 +1846,10 @@ def call_structured_ai(
     local_errors: list[str] = []
     hops_used = 0
     initial_provider = provider_order[0]
+    max_keys_in_pool = max((len(_get_provider_credentials(p)) for p in provider_order), default=1)
+    eff_max_hops = max(int(max_hops or 8), max_keys_in_pool + 5)
 
-    while hops_used < max_hops and (time.time() - t_start) < max_wall_seconds:
+    while hops_used < eff_max_hops and (time.time() - t_start) < max_wall_seconds:
         candidates = _build_candidate_buckets(
             provider_order,
             is_admin=is_admin,
