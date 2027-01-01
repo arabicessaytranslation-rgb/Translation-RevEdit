@@ -626,38 +626,63 @@ def fetch_glossary_pairs():
         return []
 
 
-def _fetch_assignments_live():
-    _, _, sheets_svc = get_google_services()
-    if not sheets_svc:
-        return []
-    try:
-        res = sheets_svc.spreadsheets().values().get(
-            spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=ASSIGNMENTS_RANGE
-        ).execute()
-        rows = res.get("values", [])
-        assignments = []
-        if len(rows) > 1:
-            for idx, r in enumerate(rows[1:]):
-                padded = list(r) + [""] * max(0, 11 - len(r))
-                rec_val = padded[4].strip()
-                assignments.append({
-                    "row_index": idx + 2,
-                    "doc_id": padded[0].strip(),
-                    "doc_name": padded[1],
-                    "translator": padded[2].lower().strip(),
-                    "reviewer": padded[3].lower().strip(),
-                    "recorder": "SKIP_AUDIO" if rec_val.upper() == "SKIP_AUDIO" else rec_val.lower(),
-                    "status": padded[5],
-                    "final_due": padded[6],
-                    "audio_link": padded[7],
-                    "t_due": padded[8],
-                    "r_due": padded[9],
-                    "rec_due": padded[10],
-                })
-        return assignments
-    except Exception:
-        _reset_thread_google_services()
-        return []
+def _fetch_assignments_live(raise_on_error: bool = False):
+    last_err = None
+    for attempt in range(2):
+        _, _, sheets_svc = get_google_services()
+        if not sheets_svc:
+            last_err = RuntimeError("Google Sheets service unavailable.")
+            _reset_thread_google_services()
+            if attempt == 0:
+                time.sleep(0.3)
+            continue
+        try:
+            res = sheets_svc.spreadsheets().values().get(
+                spreadsheetId=GLOSSARY_SPREADSHEET_ID, range=ASSIGNMENTS_RANGE
+            ).execute()
+            rows = res.get("values", [])
+            assignments = []
+            if len(rows) > 1:
+                for idx, r in enumerate(rows[1:]):
+                    padded = list(r) + [""] * max(0, 11 - len(r))
+                    rec_val = padded[4].strip()
+                    assignments.append({
+                        "row_index": idx + 2,
+                        "doc_id": padded[0].strip(),
+                        "doc_name": padded[1],
+                        "translator": padded[2].lower().strip(),
+                        "reviewer": padded[3].lower().strip(),
+                        "recorder": "SKIP_AUDIO" if rec_val.upper() == "SKIP_AUDIO" else rec_val.lower(),
+                        "status": padded[5],
+                        "final_due": padded[6],
+                        "audio_link": padded[7],
+                        "t_due": padded[8],
+                        "r_due": padded[9],
+                        "rec_due": padded[10],
+                    })
+            return assignments
+        except Exception as e:
+            last_err = e
+            _reset_thread_google_services()
+            if attempt == 0:
+                time.sleep(0.3)
+
+    if raise_on_error and last_err is not None:
+        raise last_err
+    return []
+
+
+def fetch_assignment_by_doc_id_live(doc_id: str, row_index=None):
+    """Fetches the latest live Assignments row for a document so matrix saves never clobber concurrent volunteer updates."""
+    assignments = _fetch_assignments_live(raise_on_error=False)
+    if row_index:
+        for row in assignments:
+            if row.get("row_index") == row_index and row.get("doc_id") == doc_id:
+                return row
+    for row in assignments:
+        if row.get("doc_id") == doc_id:
+            return row
+    return None
 
 
 @st.cache_data(ttl=30)
@@ -694,7 +719,7 @@ def assign_task_to_sheet(
     row_index=None,
 ):
     _, _, sheets_svc = get_google_services()
-    assignments = _fetch_assignments_live()
+    assignments = _fetch_assignments_live(raise_on_error=True)
     target_row_idx = None
     existing_audio = ""
 
@@ -763,6 +788,50 @@ def update_assignment_audio_link(doc_id, link):
             ).execute()
             break
     fetch_assignments.clear()
+
+
+def complete_recorder_assignment(
+    doc_id: str,
+    audio_link: str,
+    new_status: str = STATUS_REC_COMPLETED,
+):
+    """
+    Atomically writes both Column F (status) and Column H (audio_link) in a single
+    Google Sheets batchUpdate with retry and explicit error reporting.
+    Returns (success: bool, error_message: str).
+    """
+    last_err = None
+    for attempt in range(2):
+        try:
+            assignments = _fetch_assignments_live(raise_on_error=True)
+            target = next((t for t in assignments if t.get("doc_id") == doc_id), None)
+            if not target:
+                return False, f"لم يتم العثور على صف المقالة ({doc_id}) في ورقة Assignments."
+
+            row_idx = target["row_index"]
+            _, _, sheets_svc = get_google_services()
+            if not sheets_svc:
+                raise RuntimeError("تعذّر الاتصال بخدمة Google Sheets.")
+
+            sheets_svc.spreadsheets().values().batchUpdate(
+                spreadsheetId=GLOSSARY_SPREADSHEET_ID,
+                body={
+                    "valueInputOption": "RAW",
+                    "data": [
+                        {"range": f"'Assignments'!F{row_idx}", "values": [[new_status]]},
+                        {"range": f"'Assignments'!H{row_idx}", "values": [[audio_link]]},
+                    ],
+                },
+            ).execute()
+            fetch_assignments.clear()
+            return True, ""
+        except Exception as e:
+            last_err = e
+            _reset_thread_google_services()
+            if attempt == 0:
+                time.sleep(0.4)
+
+    return False, str(last_err or "فشل تحديث حالة التسجيل ورابط الصوت في Google Sheets.")
 
 
 # ==========================================
