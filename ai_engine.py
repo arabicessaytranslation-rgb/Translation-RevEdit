@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 import json
 import math
 import re
@@ -31,11 +31,15 @@ from ai_providers import (
 # ==========================================
 DOC_SEPARATOR = "--- Original English Document ---"
 
-# Word-weighted batch budgets (eliminates MAX_TRANS_PARAS = 5 complexity penalty)
-GROQ_BATCH_MAX_WORDS = 750
-GROQ_BATCH_MAX_BLOCKS = 35
-LARGE_CTX_BATCH_MAX_WORDS = 1500
-LARGE_CTX_BATCH_MAX_BLOCKS = 45
+# Speed-and-accuracy tuned word-weighted batch budgets:
+# Keeps Groq safely below 8K TPM bursts and Cloudflare below 4,096 output tokens
+GROQ_BATCH_MAX_WORDS = 600
+GROQ_BATCH_MAX_BLOCKS = 25
+LARGE_CTX_BATCH_MAX_WORDS = 850
+LARGE_CTX_BATCH_MAX_BLOCKS = 30
+
+# Concurrency ceiling (pure HTTP I/O threads; scales up to 5 when pool buckets allow)
+MAX_PARALLEL_WORKERS = 5
 
 # Co-packaged small table thresholds (Failure Mitigation #7)
 SMALL_TABLE_MAX_CELLS = 30
@@ -322,6 +326,13 @@ def get_admin_best_models(force_refresh: bool = False):
 def _record_error(msg: str, error_sink=None):
     if error_sink is not None and msg:
         error_sink.append(str(msg))
+
+
+def _get_effective_max_workers(total_jobs: int) -> int:
+    """Scales I/O worker pool dynamically up to MAX_PARALLEL_WORKERS based on ready buckets."""
+    cap = get_active_pool_capacity()
+    ready_buckets = max(int(cap.get("ready_buckets", 1) or 1), 1)
+    return min(ready_buckets, MAX_PARALLEL_WORKERS, max(int(total_jobs or 1), 1))
 
 
 # ==========================================
@@ -715,7 +726,7 @@ def summarize_segments(segments):
 
 
 def _get_batch_budget_for_role(role: str, pinned_provider: str = "") -> tuple[int, int]:
-    """Selects provider-aware word & block packing limits (750w/35b Groq; 1500w/45b Gemini/Cloudflare)."""
+    """Selects provider-aware word & block packing limits (600w/25b Groq; 850w/30b Gemini/Cloudflare)."""
     pin = str(pinned_provider or "").strip().lower()
     if pin == PROVIDER_GROQ:
         return GROQ_BATCH_MAX_WORDS, GROQ_BATCH_MAX_BLOCKS
@@ -1116,7 +1127,7 @@ def extract_article_brief(
             pinned_provider=pinned_provider,
             enforce_arabic_purity=False,
             max_hops=4,
-            max_wall_seconds=35.0,
+            max_wall_seconds=30.0,
             error_sink=error_sink,
             failover_sink=failover_sink,
         )
@@ -2637,7 +2648,7 @@ def _review_unified_batch(
 
 
 # ==========================================
-# 11. HIGH-LEVEL PIPELINES (TRANSLATOR, REVIEWER, RETRY)
+# 11. HIGH-LEVEL PIPELINES (STREAMING 2-BRAIN TRANSLATOR, REVIEWER, PARALLEL RETRY)
 # ==========================================
 def run_translator_ai_pipeline(
     paras,
@@ -2746,6 +2757,14 @@ def run_translator_ai_pipeline(
             "arabic_translation": "", "glossary_notes": "⚠ Error", "user_arabic": "", "is_approved": False,
         }
 
+    def _get_prev_arabic_tail(b_idx: int) -> str:
+        if b_idx <= 0:
+            return ""
+        prev_chunk = final_chunks[b_idx - 1] or pass1_chunks[b_idx - 1]
+        if prev_chunk:
+            return _extract_tail_context(prev_chunk[-1].get("arabic_translation", ""))
+        return ""
+
     def _run_p1(b_idx: int, batch: list[dict]):
         if exhausted_event.is_set():
             return b_idx, [_empty_placeholder(b) for b in batch], "", "", []
@@ -2762,6 +2781,20 @@ def run_translator_ai_pipeline(
             exhausted_event.set()
             local_errs.append(str(exc))
             return b_idx, [_empty_placeholder(b) for b in batch], "", "", local_errs
+
+    def _run_p2(b_idx: int, p1_chunk: list[dict], prev_ar_tail: str, p1_sig: str):
+        if exhausted_event.is_set() or not any(_segment_has_arabic(s) for s in (p1_chunk or [])):
+            return b_idx, p1_chunk, "", []
+        local_errs: list[str] = []
+        prev_ctx = _build_batch_read_only_context(
+            batches, b_idx, lambda x: x.get("text", ""), prev_arabic_tail=prev_ar_tail
+        )
+        p2_out, m_lbl = _polish_unified_batch_pass2(
+            p1_chunk, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
+            exclude_model_signature=p1_sig, is_admin=is_admin,
+            pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
+        )
+        return b_idx, p2_out, m_lbl, local_errs
 
     def _run_large_tbl(tbl_blk: dict):
         if exhausted_event.is_set():
@@ -2796,10 +2829,10 @@ def run_translator_ai_pipeline(
             seg["audit_notes"] = res["audit_notes"]
         return seg, res.get("model_used", ""), local_errs
 
-    cap = get_active_pool_capacity()
-    max_workers = min(max(cap.get("ready_buckets", 1), 1), 3, max(total_batches + total_large_tables, 1))
+    total_initial_jobs = total_batches + total_large_tables
+    max_workers = _get_effective_max_workers(total_initial_jobs)
 
-    if max_workers <= 1 or (total_batches <= 1 and total_large_tables == 0):
+    if max_workers <= 1 or total_initial_jobs <= 1:
         for b_idx, batch in enumerate(batches):
             _, out, m_lbl, sig, errs = _run_p1(b_idx, batch)
             pass1_chunks[b_idx], pass1_sigs[b_idx] = out, sig
@@ -2809,6 +2842,25 @@ def run_translator_ai_pipeline(
             completed += 1
             if on_batch_done:
                 on_batch_done(completed, total_steps, m_lbl)
+
+            if auto_polish:
+                if not exhausted_event.is_set() and any(_segment_has_arabic(s) for s in (out or [])):
+                    _, p2_out, p2_lbl, p2_errs = _run_p2(b_idx, out or [], _get_prev_arabic_tail(b_idx), sig)
+                    final_chunks[b_idx] = p2_out
+                    _note_model(p2_lbl)
+                    for e in p2_errs:
+                        _record_error(e, error_sink)
+                    completed += 1
+                    if on_batch_done:
+                        on_batch_done(completed, total_steps, p2_lbl or m_lbl)
+                else:
+                    final_chunks[b_idx] = out
+                    completed += 1
+                    if on_batch_done:
+                        on_batch_done(completed, total_steps, m_lbl)
+            else:
+                final_chunks[b_idx] = out
+
         for tb in large_table_blocks:
             t_seg, m_lbl, errs = _run_large_tbl(tb)
             large_table_map[t_seg["id"]] = t_seg
@@ -2819,72 +2871,65 @@ def run_translator_ai_pipeline(
             if on_batch_done:
                 on_batch_done(completed, total_steps, m_lbl)
     else:
+        # Streaming Two-Brain Executor: Pass 2 launches for each batch the instant its Pass 1 completes
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futs = {executor.submit(_run_p1, idx, b): ("text", idx) for idx, b in enumerate(batches)}
+            pending: dict[Any, tuple[str, int]] = {}
+            for idx, b in enumerate(batches):
+                pending[executor.submit(_run_p1, idx, b)] = ("pass1", idx)
             for tb in large_table_blocks:
-                futs[executor.submit(_run_large_tbl, tb)] = ("table", tb["id"])
-            for fut in as_completed(futs):
-                kind, _ = futs[fut]
-                if kind == "text":
-                    b_idx, out, m_lbl, sig, errs = fut.result()
-                    pass1_chunks[b_idx], pass1_sigs[b_idx] = out, sig
-                else:
-                    t_seg, m_lbl, errs = fut.result()
-                    large_table_map[t_seg["id"]] = t_seg
-                _note_model(m_lbl)
-                for e in errs:
-                    _record_error(e, error_sink)
-                completed += 1
-                if on_batch_done:
-                    on_batch_done(completed, total_steps, m_lbl)
+                pending[executor.submit(_run_large_tbl, tb)] = ("table", tb["id"])
 
-    if auto_polish and not exhausted_event.is_set() and total_batches > 0:
-        def _run_p2(b_idx: int, p1_chunk: list[dict], prev_ar_tail: str):
-            if exhausted_event.is_set() or not any(_segment_has_arabic(s) for s in (p1_chunk or [])):
-                return b_idx, p1_chunk, "", []
-            local_errs: list[str] = []
-            prev_ctx = _build_batch_read_only_context(
-                batches, b_idx, lambda x: x.get("text", ""), prev_arabic_tail=prev_ar_tail
-            )
-            p2_out, m_lbl = _polish_unified_batch_pass2(
-                p1_chunk, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
-                exclude_model_signature=pass1_sigs[b_idx], is_admin=is_admin,
-                pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
-            )
-            return b_idx, p2_out, m_lbl, local_errs
+            while pending:
+                done_futs, _ = wait(list(pending.keys()), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    kind, _ = pending.pop(fut)
+                    if kind == "pass1":
+                        b_idx, out, m_lbl, sig, errs = fut.result()
+                        pass1_chunks[b_idx], pass1_sigs[b_idx] = out, sig
+                        _note_model(m_lbl)
+                        for e in errs:
+                            _record_error(e, error_sink)
+                        completed += 1
+                        if on_batch_done:
+                            on_batch_done(completed, total_steps, m_lbl)
 
-        if total_batches == 1 or max_workers <= 1:
-            for b_idx, p1_chunk in enumerate(pass1_chunks):
-                prev_tail = _extract_tail_context(final_chunks[b_idx - 1][-1].get("arabic_translation", "")) if (b_idx > 0 and final_chunks[b_idx - 1]) else ""
-                _, p2_out, m_lbl, errs = _run_p2(b_idx, p1_chunk or [], prev_tail)
-                final_chunks[b_idx] = p2_out
-                _note_model(m_lbl)
-                for e in errs:
-                    _record_error(e, error_sink)
-                completed += 1
-                if on_batch_done:
-                    on_batch_done(completed, total_steps, m_lbl)
-        else:
-            with ThreadPoolExecutor(max_workers=min(max_workers, total_batches)) as executor:
-                futs = []
-                for idx, p1_chunk in enumerate(pass1_chunks):
-                    prev_tail = _extract_tail_context(pass1_chunks[idx - 1][-1].get("arabic_translation", "")) if (idx > 0 and pass1_chunks[idx - 1]) else ""
-                    futs.append(executor.submit(_run_p2, idx, p1_chunk or [], prev_tail))
-                for fut in as_completed(futs):
-                    b_idx, p2_out, m_lbl, errs = fut.result()
-                    final_chunks[b_idx] = p2_out
-                    _note_model(m_lbl)
-                    for e in errs:
-                        _record_error(e, error_sink)
-                    completed += 1
-                    if on_batch_done:
-                        on_batch_done(completed, total_steps, m_lbl)
-    else:
-        final_chunks = pass1_chunks
+                        if auto_polish:
+                            if not exhausted_event.is_set() and any(_segment_has_arabic(s) for s in (out or [])):
+                                prev_tail = _get_prev_arabic_tail(b_idx)
+                                p2_fut = executor.submit(_run_p2, b_idx, out or [], prev_tail, sig)
+                                pending[p2_fut] = ("pass2", b_idx)
+                            else:
+                                final_chunks[b_idx] = out
+                                completed += 1
+                                if on_batch_done:
+                                    on_batch_done(completed, total_steps, m_lbl)
+                        else:
+                            final_chunks[b_idx] = out
+
+                    elif kind == "pass2":
+                        b_idx, p2_out, p2_lbl, p2_errs = fut.result()
+                        final_chunks[b_idx] = p2_out
+                        _note_model(p2_lbl)
+                        for e in p2_errs:
+                            _record_error(e, error_sink)
+                        completed += 1
+                        if on_batch_done:
+                            on_batch_done(completed, total_steps, p2_lbl)
+
+                    else:
+                        t_seg, m_lbl, errs = fut.result()
+                        large_table_map[t_seg["id"]] = t_seg
+                        _note_model(m_lbl)
+                        for e in errs:
+                            _record_error(e, error_sink)
+                        completed += 1
+                        if on_batch_done:
+                            on_batch_done(completed, total_steps, m_lbl)
 
     by_id: dict[int, dict] = {}
-    for chunk in final_chunks:
-        for seg in chunk or []:
+    for b_idx, chunk in enumerate(final_chunks):
+        eff_chunk = chunk if chunk is not None else (pass1_chunks[b_idx] or [])
+        for seg in eff_chunk:
             clean_seg = {
                 "id": seg["id"],
                 "block_type": seg.get("block_type", "paragraph"),
@@ -3124,8 +3169,7 @@ def run_reviewer_ai_pipeline(
         }
         return out_seg, res.get("model_used", ""), local_errs
 
-    cap = get_active_pool_capacity()
-    max_workers = min(max(cap.get("ready_buckets", 1), 1), 3, total_jobs)
+    max_workers = _get_effective_max_workers(total_jobs)
 
     if max_workers <= 1 or total_jobs == 1:
         for idx, rb in enumerate(rev_batches):
@@ -3218,17 +3262,36 @@ def retry_incomplete_segments(
             for idx in text_missing
         ]
         idx_by_id = {b["id"]: b["_orig_idx"] for b in retry_blocks}
-        for rb in _build_unified_batches(retry_blocks, max_w, max_b):
+        retry_batches = _build_unified_batches(retry_blocks, max_w, max_b)
+        max_workers = _get_effective_max_workers(len(retry_batches))
+        exhausted_event = threading.Event()
+
+        def _run_retry_batch(rb: list[dict]):
+            if exhausted_event.is_set():
+                return rb, [], "", [], True
+            local_errs: list[str] = []
             try:
                 p1_out, m1, sig1 = _translate_unified_batch_pass1(
                     rb, glossary_pairs, article_brief=article_brief,
-                    pinned_provider=pinned_provider, error_sink=error_sink, failover_sink=failover_sink,
+                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
                 )
                 p2_out, m2 = _polish_unified_batch_pass2(
                     p1_out, glossary_pairs, article_brief=article_brief, exclude_model_signature=sig1,
-                    pinned_provider=pinned_provider, error_sink=error_sink, failover_sink=failover_sink,
+                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
                 )
-                used_m = m2 or m1
+                return rb, p2_out, (m2 or m1), local_errs, False
+            except AllProvidersExhaustedError as exc:
+                exhausted_event.set()
+                local_errs.append(str(exc))
+                return rb, [], "", local_errs, True
+
+        if max_workers <= 1 or len(retry_batches) <= 1:
+            for rb in retry_batches:
+                _, p2_out, used_m, errs, hit_exhausted = _run_retry_batch(rb)
+                for e in errs:
+                    _record_error(e, error_sink)
+                if hit_exhausted:
+                    return segments
                 for res_seg in p2_out:
                     orig_i = idx_by_id.get(int(res_seg["id"]))
                     if orig_i is not None and res_seg.get("arabic_translation"):
@@ -3238,8 +3301,23 @@ def retry_incomplete_segments(
                 done_steps += len(rb)
                 if on_step_done:
                     on_step_done(min(done_steps, total_missing), total_missing, used_m)
-            except AllProvidersExhaustedError as exc:
-                _record_error(str(exc), error_sink)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futs = [executor.submit(_run_retry_batch, rb) for rb in retry_batches]
+                for fut in as_completed(futs):
+                    rb, p2_out, used_m, errs, _ = fut.result()
+                    for e in errs:
+                        _record_error(e, error_sink)
+                    for res_seg in p2_out:
+                        orig_i = idx_by_id.get(int(res_seg["id"]))
+                        if orig_i is not None and res_seg.get("arabic_translation"):
+                            segments[orig_i]["arabic_translation"] = res_seg["arabic_translation"]
+                            segments[orig_i]["user_arabic"] = res_seg["arabic_translation"]
+                            segments[orig_i]["glossary_notes"] = res_seg.get("glossary_notes", "")
+                    done_steps += len(rb)
+                    if on_step_done:
+                        on_step_done(min(done_steps, total_missing), total_missing, used_m)
+            if exhausted_event.is_set():
                 return segments
         remaining = table_missing
     else:
@@ -3542,20 +3620,54 @@ def deep_polish_admin_segments(
     ]
     max_w, max_b = _get_batch_budget_for_role("pass2", pinned_provider=pinned_prov)
     batches = build_word_budget_batches(pair_items, lambda x: x["english"], max_w, max_b)
-    updated_segments, used_model = [], ""
+    batch_results: list[Optional[list[dict]]] = [None] * len(batches)
+    used_model = ""
+    completed = 0
 
-    for b_idx, batch in enumerate(batches):
-        prev_tail = _extract_tail_context(updated_segments[-1].get("arabic", "")) if updated_segments else ""
+    def _run_deep_batch(b_idx: int, batch: list[dict]):
+        local_errs: list[str] = []
+        prev_tail = (
+            _extract_tail_context(batches[b_idx - 1][-1].get("arabic_translation", ""))
+            if (b_idx > 0 and batches[b_idx - 1]) else ""
+        )
         prev_ctx = _build_batch_read_only_context(batches, b_idx, lambda x: x["english"], prev_arabic_tail=prev_tail)
         pol_res, m_lbl = _polish_unified_batch_pass2(
             batch, active_glossary, article_brief=manual_brief, prev_context=prev_ctx,
             system_instruction_override=ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION,
             is_admin=use_pro_models, pinned_provider=pinned_prov,
-            error_sink=errs, failover_sink=failovers,
+            error_sink=local_errs, failover_sink=failovers,
         )
-        if m_lbl:
-            used_model = m_lbl
-        pol_by_id = {int(r["id"]): r for r in pol_res}
+        return b_idx, pol_res, m_lbl, local_errs
+
+    max_workers = _get_effective_max_workers(len(batches))
+    if max_workers <= 1 or len(batches) <= 1:
+        for b_idx, batch in enumerate(batches):
+            _, pol_res, m_lbl, local_errs = _run_deep_batch(b_idx, batch)
+            batch_results[b_idx] = pol_res
+            if m_lbl:
+                used_model = m_lbl
+            for e in local_errs:
+                _record_error(e, errs)
+            completed += 1
+            if on_batch_done:
+                on_batch_done(completed, len(batches), used_model)
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futs = [executor.submit(_run_deep_batch, b_idx, batch) for b_idx, batch in enumerate(batches)]
+            for fut in as_completed(futs):
+                b_idx, pol_res, m_lbl, local_errs = fut.result()
+                batch_results[b_idx] = pol_res
+                if m_lbl:
+                    used_model = m_lbl
+                for e in local_errs:
+                    _record_error(e, errs)
+                completed += 1
+                if on_batch_done:
+                    on_batch_done(completed, len(batches), used_model)
+
+    updated_segments = []
+    for b_idx, batch in enumerate(batches):
+        pol_by_id = {int(r["id"]): r for r in (batch_results[b_idx] or [])}
         for item in batch:
             pr = pol_by_id.get(item["id"], {})
             updated_segments.append({
@@ -3564,8 +3676,6 @@ def deep_polish_admin_segments(
                 "glossary_notes": pr.get("glossary_notes", "None"),
                 "audit_notes": pr.get("audit_notes", ""),
             })
-        if on_batch_done:
-            on_batch_done(b_idx + 1, len(batches), used_model)
 
     return {
         "ok": True,
