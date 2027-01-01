@@ -1,6 +1,7 @@
 from collections import Counter
 from datetime import datetime, timedelta
 import gc
+import hashlib
 import html as html_lib
 import time
 
@@ -80,6 +81,16 @@ _MATRIX_SORT_OPTIONS = {
     "stage": "📊 حسب المرحلة",
 }
 
+_MATRIX_KEY_PREFIXES = (
+    "mx_s_",
+    "mx_rec_",
+    "mx_r_",
+    "mx_t_",
+    "mx_recdue_",
+    "mx_rdue_",
+    "mx_tdue_",
+)
+
 
 def _article_sort_key(doc_name: str):
     """Places numbered articles (1, 2, ..., 10) in exact numeric order ahead of unnumbered files."""
@@ -87,6 +98,20 @@ def _article_sort_key(doc_name: str):
     if num is not None:
         return (0, num, natural_sort_key(doc_name))
     return (1, 0, natural_sort_key(doc_name))
+
+
+def _row_state_fingerprint(
+    cur_status: str,
+    cur_t: str,
+    cur_r: str,
+    cur_rec: str,
+    orig_t_date,
+    orig_r_date,
+    orig_rec_date,
+) -> str:
+    """Short hash of a row's live Sheet values so background volunteer updates invalidate stale admin widgets."""
+    raw = f"{cur_status}|{cur_t}|{cur_r}|{cur_rec}|{orig_t_date}|{orig_r_date}|{orig_rec_date}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]
 
 
 def _matrix_task_sort_key(task_entry, sort_mode: str, today_dt):
@@ -1046,6 +1071,8 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
 
     filtered_tasks.sort(key=lambda entry: _matrix_task_sort_key(entry, matrix_sort_mode, today_dt))
     now_ts = time.time()
+    active_fps = st.session_state.setdefault("_mx_active_fp", {})
+    drifted_docs = []
 
     with st.form("pipeline_matrix_form", border=False):
         top_save_col, top_mail_col = st.columns([2.2, 2.8])
@@ -1071,6 +1098,18 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
             orig_t_date = parse_sheet_date(t.get("t_due", ""))
             orig_r_date = parse_sheet_date(t.get("r_due", ""))
             orig_rec_date = parse_sheet_date(t.get("rec_due", ""))
+
+            # State-fingerprinted widget suffix prevents stale session dropdowns from reverting live Sheet updates
+            row_fp = _row_state_fingerprint(
+                cur_status, cur_t, cur_r, cur_rec, orig_t_date, orig_r_date, orig_rec_date
+            )
+            prev_fp = active_fps.get(uid)
+            if prev_fp and prev_fp != row_fp:
+                for pref in _MATRIX_KEY_PREFIXES:
+                    st.session_state.pop(f"{pref}{uid}_{prev_fp}", None)
+                drifted_docs.append(t.get("doc_name", "Untitled"))
+            active_fps[uid] = row_fp
+            w_uid = f"{uid}_{row_fp}"
 
             active_due_dt = None
             if cur_phase == "Translation":
@@ -1127,7 +1166,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                     stage_options,
                     index=stage_options.index(cur_status),
                     format_func=lambda s, cs=cur_status: format_stage_dropdown(s, cs),
-                    key=f"mx_s_{uid}",
+                    key=f"mx_s_{w_uid}",
                     label_visibility="collapsed",
                 )
                 safe_doc_name = html_lib.escape(t.get("doc_name", "Untitled"))
@@ -1160,7 +1199,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                         row_rec_opts,
                         index=row_rec_opts.index(cur_rec),
                         format_func=lambda x: format_vol_name(x, vols),
-                        key=f"mx_rec_{uid}",
+                        key=f"mx_rec_{w_uid}",
                         label_visibility="collapsed",
                     )
                 with c_rev:
@@ -1170,7 +1209,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                         row_r_opts,
                         index=row_r_opts.index(cur_r),
                         format_func=lambda x: format_vol_name(x, vols),
-                        key=f"mx_r_{uid}",
+                        key=f"mx_r_{w_uid}",
                         label_visibility="collapsed",
                     )
                 with c_tr:
@@ -1180,7 +1219,7 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                         row_t_opts,
                         index=row_t_opts.index(cur_t),
                         format_func=lambda x: format_vol_name(x, vols) if x else "🤖 AI Bypass / غير معين",
-                        key=f"mx_t_{uid}",
+                        key=f"mx_t_{w_uid}",
                         label_visibility="collapsed",
                     )
                 with c_lbl_vol:
@@ -1193,19 +1232,19 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
                 new_rec_date = d_rec.date_input(
                     "موعد التسجيل",
                     value=orig_rec_date,
-                    key=f"mx_recdue_{uid}",
+                    key=f"mx_recdue_{w_uid}",
                     label_visibility="collapsed",
                 )
                 new_r_date = d_rev.date_input(
                     "موعد التدقيق",
                     value=orig_r_date,
-                    key=f"mx_rdue_{uid}",
+                    key=f"mx_rdue_{w_uid}",
                     label_visibility="collapsed",
                 )
                 new_t_date = d_tr.date_input(
                     "موعد الترجمة",
                     value=orig_t_date,
-                    key=f"mx_tdue_{uid}",
+                    key=f"mx_tdue_{w_uid}",
                     label_visibility="collapsed",
                 )
                 d_lbl_date.markdown("<div class='mx-row-label'>تاريخ التسليم</div>", unsafe_allow_html=True)
@@ -1230,23 +1269,38 @@ def render_pipeline_tab(docs_service, drive_service, vols, sessions_map, glossar
             use_container_width=True,
         )
 
+    if drifted_docs:
+        st.toast(
+            f"🔄 تم تحديث {len(drifted_docs)} مقالة تلقائياً من Google Sheets دون استبدالها.",
+            icon="🔄",
+        )
+
     # Processing block intentionally placed OUTSIDE st.form(...) so dialogs trigger cleanly
     if save_top or save_bottom:
         changed_entries = []
         for entry in form_entries:
             t_orig = entry["task"]
             skip_audio = entry["new_rec"] == "SKIP_AUDIO"
-            changed = (
-                entry["new_s"] != t_orig.get("status", "")
-                or entry["new_t"] != t_orig.get("translator", "")
-                or entry["new_r"] != t_orig.get("reviewer", "")
-                or entry["new_rec"] != t_orig.get("recorder", "")
-                or entry["new_t_date"] != entry["orig_t_date"]
-                or entry["new_r_date"] != entry["orig_r_date"]
-                or (not skip_audio and entry["new_rec_date"] != entry["orig_rec_date"])
-                or (skip_audio and bool(t_orig.get("rec_due", "")))
-            )
-            if changed:
+            changed_fields = []
+            if entry["new_s"] != t_orig.get("status", ""):
+                changed_fields.append("status")
+            if entry["new_t"] != t_orig.get("translator", ""):
+                changed_fields.append("translator")
+            if entry["new_r"] != t_orig.get("reviewer", ""):
+                changed_fields.append("reviewer")
+            if entry["new_rec"] != t_orig.get("recorder", ""):
+                changed_fields.append("recorder")
+            if entry["new_t_date"] != entry["orig_t_date"]:
+                changed_fields.append("t_due")
+            if entry["new_r_date"] != entry["orig_r_date"]:
+                changed_fields.append("r_due")
+            if (not skip_audio and entry["new_rec_date"] != entry["orig_rec_date"]) or (
+                skip_audio and bool(t_orig.get("rec_due", ""))
+            ):
+                changed_fields.append("rec_due")
+
+            if changed_fields:
+                entry["changed_fields"] = changed_fields
                 changed_entries.append(entry)
 
         if not changed_entries:
