@@ -6,19 +6,18 @@ import requests
 import streamlit as st
 
 from ai_engine import (
-    get_admin_best_models,
-    get_api_key_list,
-    get_filtered_live_models,
     test_ai_engine_sample,
     test_provider_sample_for_lab,
 )
 from ai_providers import (
     VALID_ROUTING_STRATEGIES,
     get_configured_providers,
+    get_provider_model_details,
     get_provider_telemetry_snapshot,
     get_routing_strategy,
     refresh_provider_registry_from_secrets,
     reset_provider_cooldowns,
+    run_all_providers_key_audit,
     set_provider_enabled,
     set_routing_strategy,
 )
@@ -451,7 +450,7 @@ def render_ai_lab_tab(glossary_pairs):
     st.subheader("🎛️ مركز قيادة مزودي الذكاء الاصطناعي (Multi-Provider Command Center)")
     st.caption(
         "مراقبة حية لجميع المزودين (Gemini / Groq / Cloudflare وأي مزود إضافي) والتحكم في استراتيجية التوجيه "
-        "وفحص جودة العربية دون لمس Google Drive أو Google Sheets."
+        "وفحص جودة العربية واستقلالية المفاتيح دون لمس Google Drive أو Google Sheets."
     )
 
     # ---------------------------------------------------------
@@ -490,7 +489,7 @@ def render_ai_lab_tab(glossary_pairs):
         hide_index=True,
     )
 
-    # Action Row: Refresh Discovery & Clear Cooldowns + Gemini Model Inspection
+    # Action Row: Refresh Discovery & Clear Cooldowns + Multi-Provider Live Model Inspector
     c_act1, c_act2 = st.columns([1.4, 1.4])
     if c_act1.button(
         "🔄 Refresh Discovery & Clear Cooldowns",
@@ -498,27 +497,123 @@ def render_ai_lab_tab(glossary_pairs):
         use_container_width=True,
         key="ai_lab_refresh_cooldowns",
     ):
-        with st.spinner("جاري تحديث اكتشاف النماذج الحية وتصفير فترات التهدئة..."):
-            reset_provider_cooldowns(refresh_discovery=True)
-        st.toast("تم تحديث النماذج الحية وتصفير فترات التهدئة بنجاح!", icon="✅")
+        with st.spinner("جاري تحديث اكتشاف النماذج الحية وتصفير فترات التهدئة والعدادات..."):
+            reset_provider_cooldowns(refresh_discovery=True, clear_telemetry=True)
+            st.session_state.pop("ai_lab_model_inspector_details", None)
+        st.toast("تم تحديث النماذج الحية وتصفير فترات التهدئة والعدادات بنجاح!", icon="✅")
         st.rerun()
 
     if c_act2.button(
-        "🔍 فحص تفاصيل نماذج Gemini (Bulk & Pro)",
+        "🔍 فحص جميع النماذج الحية والسرعة (Gemini / Groq / Cloudflare)",
         use_container_width=True,
         key="ai_lab_check_models",
     ):
-        g_keys = get_api_key_list()
-        bulk_models = get_filtered_live_models(force_refresh=True)
-        admin_models = get_admin_best_models(force_refresh=True)
-        st.info(
-            f"🔑 **مفاتيح Gemini المفعّلة:** {len(g_keys)}\n\n"
-            f"⚡ **نماذج خط العمل (Flash / Flash-Lite):** `{', '.join(bulk_models) or '—'}`\n\n"
-            f"👑 **نماذج مترجم الإدارة (Pro أولاً):** `{', '.join(admin_models) or '—'}`"
-        )
+        with st.spinner("جاري سحب قائمة النماذج الحية من جميع المزودين..."):
+            st.session_state["ai_lab_model_inspector_details"] = get_provider_model_details(force_refresh=True)
+
+    inspected_details = st.session_state.get("ai_lab_model_inspector_details")
+    if inspected_details:
+        with st.expander("📋 تفاصيل النماذج الحية المكتشفة وترتيب السرعة التكيّفي", expanded=True):
+            for p_det in inspected_details:
+                pname = p_det["provider_name"]
+                k_cnt = p_det["key_count"]
+                t_out = p_det["timeout_s"]
+                bulk_m = p_det.get("bulk_models") or []
+                admin_m = p_det.get("admin_models") or []
+
+                st.markdown(
+                    f"**{pname}** — المفاتيح/الحسابات: `{k_cnt}` | مهلة الاستجابة: `{int(t_out)}ث` | "
+                    f"النماذج النشطة: `{len(bulk_m)}`"
+                )
+                st.caption(f"⚡ خط العمل (مرتّب حسب الأولوية والسرعة): `{', '.join(bulk_m) or '—'}`")
+                if admin_m:
+                    st.caption(f"👑 نماذج الإدارة (Pro أولاً): `{', '.join(admin_m)}`")
+
+                m_stats = p_det.get("model_stats") or []
+                if any(s["success"] > 0 or s["failed"] > 0 or s["rpm_429"] > 0 for s in m_stats):
+                    stat_rows = [
+                        {
+                            "الترتيب": s["rank"],
+                            "النموذج": s["display"],
+                            "نجاح": s["success"],
+                            "فشل": s["failed"],
+                            "429": s["rpm_429"],
+                            "متوسط الزمن (ث)": s["avg_latency_s"],
+                        }
+                        for s in m_stats
+                    ]
+                    st.dataframe(pd.DataFrame(stat_rows), use_container_width=True, hide_index=True)
 
     # ---------------------------------------------------------
-    # 2. RUNTIME ROUTING STRATEGY & SESSION PROVIDER TOGGLES
+    # 2. PER-KEY HEALTH & PROJECT ISOLATION AUDIT (ZERO RAW SECRETS)
+    # ---------------------------------------------------------
+    st.divider()
+    st.markdown("### 🔐 فحص صحة المفاتيح واستقلالية المشاريع والحسابات (Per-Key & Project Audit)")
+    with st.container(border=True):
+        audit_c1, audit_c2, audit_c3 = st.columns([2, 1, 1])
+        with audit_c2:
+            opt_live_ping = st.checkbox(
+                "فحص استجابة حي (4–8 tokens)",
+                value=True,
+                key="ai_lab_all_audit_ping_chk",
+            )
+        with audit_c3:
+            opt_project_probe = st.checkbox(
+                "كشف مشاريع Gemini المشتركة",
+                value=True,
+                key="ai_lab_all_audit_proj_chk",
+            )
+        with audit_c1:
+            if st.button(
+                "🛡️ فحص جميع المفاتيح (Gemini / Groq / Cloudflare)",
+                use_container_width=True,
+                key="ai_lab_run_all_key_audit_btn",
+            ):
+                with st.spinner("جارٍ فحص جميع المفاتيح واستقلالية المشاريع والحسابات بدون كشف المفاتيح الخام..."):
+                    st.session_state["ai_lab_all_key_audit_result"] = run_all_providers_key_audit(
+                        run_live_ping=opt_live_ping,
+                        run_project_probe=opt_project_probe,
+                    )
+
+        audit_res = st.session_state.get("ai_lab_all_key_audit_result")
+        if audit_res:
+            if audit_res.get("ok"):
+                st.success(audit_res.get("summary_ar", ""))
+            elif audit_res.get("valid_keys", 0) > 0:
+                st.warning(audit_res.get("summary_ar", ""))
+            else:
+                st.error(audit_res.get("summary_ar", ""))
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("إجمالي المفاتيح", audit_res.get("total_keys", 0))
+            m2.metric("المفاتيح الصالحة", audit_res.get("valid_keys", 0))
+            m3.metric("الحصص المستقلة", audit_res.get("unique_pools", 0))
+            m4.metric("مشاريع Gemini المستقلة", audit_res.get("gemini_unique_projects", 0))
+
+            audit_rows = audit_res.get("rows") or []
+            if audit_rows:
+                display_audit = [
+                    {
+                        "المزود": r.get("provider", ""),
+                        "المفتاح": f"Key #{r.get('key_index', '')}",
+                        "المعرّف المخفي": r.get("masked_key", "***"),
+                        "البصمة (SHA)": r.get("key_fp", ""),
+                        "الحالة": r.get("ping_badge", ""),
+                        "المشروع / الحساب": r.get("project_label", "—"),
+                        "النماذج الحية": r.get("models_count", 0),
+                        "الزمن (ث)": r.get("latency_s", 0.0),
+                        "ملاحظات": r.get("notes", ""),
+                    }
+                    for r in audit_rows
+                ]
+                st.dataframe(pd.DataFrame(display_audit), use_container_width=True, hide_index=True)
+
+            st.caption(
+                f"آخر فحص: {audit_res.get('checked_at', '')} — لا يتم عرض أو تخزين أي مفتاح خام في الواجهة."
+            )
+
+    # ---------------------------------------------------------
+    # 3. RUNTIME ROUTING STRATEGY & SESSION PROVIDER TOGGLES
     # ---------------------------------------------------------
     st.divider()
     st.markdown("### 🧭 استراتيجية التوجيه والتحكم الفوري بالجلسة")
@@ -557,7 +652,7 @@ def render_ai_lab_tab(glossary_pairs):
             st.warning("⚠️ لم يتم إعداد أي مزود ذكاء اصطناعي في Streamlit Secrets بعد.")
 
     # ---------------------------------------------------------
-    # 3. LIVE DIAGNOSTICS: TEST EACH PROVIDER + FULL 2-PASS TEST
+    # 4. LIVE DIAGNOSTICS: TEST EACH PROVIDER + FULL 2-PASS TEST
     # ---------------------------------------------------------
     st.divider()
     st.markdown("### 🧪 اختبار حي لجودة العربية والنقاء والسرعة")
