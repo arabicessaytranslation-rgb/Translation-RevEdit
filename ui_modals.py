@@ -30,8 +30,10 @@ from services import (
     STATUS_TRANS_COMPLETED,
     apply_doc_profile_to_blocks,
     clear_all_caches,
+    complete_recorder_assignment,
     ensure_session_row_for_admin,
     extract_text_from_drive,
+    fetch_assignment_by_doc_id_live,
     fetch_assignments,
     fetch_volunteers,
     format_role_notification_email,
@@ -43,7 +45,6 @@ from services import (
     send_bulk_system_emails,
     send_system_email,
     transition_task_and_notify,
-    update_assignment_audio_link,
     update_assignment_status,
     upload_audio_to_drive,
     verify_drive_has_arabic,
@@ -1142,6 +1143,7 @@ def _execute_matrix_save(payload: dict) -> dict:
     live_info = st.empty()
 
     updated_names = []
+    preserved_notes = []
     save_errors = []
     matrix_email_outbox = []
     total_emails_sent = 0
@@ -1150,8 +1152,9 @@ def _execute_matrix_save(payload: dict) -> dict:
     with st.status(f"💾 جاري حفظ تعديلات {len(changed_entries)} مقالة...", expanded=True) as status_box:
         for idx, entry in enumerate(changed_entries, start=1):
             t_orig = entry["task"]
+            d_id = t_orig.get("doc_id")
             doc_name = t_orig.get("doc_name", "Untitled")
-            skip_audio = entry["new_rec"] == "SKIP_AUDIO"
+            changed_fields = set(entry.get("changed_fields") or [])
 
             prog.progress(
                 idx / total_steps,
@@ -1159,21 +1162,65 @@ def _execute_matrix_save(payload: dict) -> dict:
             )
             live_info.info(f"📝 جاري حفظ تعديلات المقالة **{idx}/{len(changed_entries)}**: {doc_name}")
 
-            final_t_due = resolve_updated_due(entry["new_t_date"], entry["orig_t_date"], t_orig.get("t_due", ""))
-            final_r_due = resolve_updated_due(entry["new_r_date"], entry["orig_r_date"], t_orig.get("r_due", ""))
-            final_rec_due = (
-                ""
-                if skip_audio
-                else resolve_updated_due(entry["new_rec_date"], entry["orig_rec_date"], t_orig.get("rec_due", ""))
-            )
+            # Re-fetch the live row right before writing so only explicitly edited fields are applied
+            live_row = fetch_assignment_by_doc_id_live(d_id, row_index=t_orig.get("row_index"))
+            base_task = live_row if live_row else t_orig
+
+            if changed_fields:
+                eff_s = entry["new_s"] if "status" in changed_fields else base_task.get("status", "")
+                eff_t = entry["new_t"] if "translator" in changed_fields else base_task.get("translator", "")
+                eff_r = entry["new_r"] if "reviewer" in changed_fields else base_task.get("reviewer", "")
+                eff_rec = entry["new_rec"] if "recorder" in changed_fields else base_task.get("recorder", "")
+                skip_audio = eff_rec == "SKIP_AUDIO"
+
+                final_t_due = (
+                    resolve_updated_due(entry["new_t_date"], entry["orig_t_date"], base_task.get("t_due", ""))
+                    if "t_due" in changed_fields
+                    else base_task.get("t_due", "")
+                )
+                final_r_due = (
+                    resolve_updated_due(entry["new_r_date"], entry["orig_r_date"], base_task.get("r_due", ""))
+                    if "r_due" in changed_fields
+                    else base_task.get("r_due", "")
+                )
+                if skip_audio:
+                    final_rec_due = ""
+                elif "rec_due" in changed_fields:
+                    final_rec_due = resolve_updated_due(
+                        entry["new_rec_date"], entry["orig_rec_date"], base_task.get("rec_due", "")
+                    )
+                else:
+                    final_rec_due = base_task.get("rec_due", "")
+
+                if (
+                    live_row
+                    and "status" not in changed_fields
+                    and live_row.get("status", "") != t_orig.get("status", "")
+                ):
+                    note = f"{doc_name} (أُبقيت الحالة المحدّثة: {live_row.get('status', '')})"
+                    preserved_notes.append(note)
+                    st.write(f"🛡️ تم الحفاظ على أحدث حالة من الشيت لـ **{doc_name}**: `{live_row.get('status', '')}`")
+            else:
+                eff_s = entry["new_s"]
+                eff_t = entry["new_t"]
+                eff_r = entry["new_r"]
+                eff_rec = entry["new_rec"]
+                skip_audio = eff_rec == "SKIP_AUDIO"
+                final_t_due = resolve_updated_due(entry["new_t_date"], entry["orig_t_date"], base_task.get("t_due", ""))
+                final_r_due = resolve_updated_due(entry["new_r_date"], entry["orig_r_date"], base_task.get("r_due", ""))
+                final_rec_due = (
+                    ""
+                    if skip_audio
+                    else resolve_updated_due(entry["new_rec_date"], entry["orig_rec_date"], base_task.get("rec_due", ""))
+                )
 
             try:
                 transition_task_and_notify(
-                    task=t_orig,
-                    new_t=entry["new_t"],
-                    new_r=entry["new_r"],
-                    new_rec=entry["new_rec"],
-                    new_s=entry["new_s"],
+                    task=base_task,
+                    new_t=eff_t,
+                    new_r=eff_r,
+                    new_rec=eff_rec,
+                    new_s=eff_s,
                     new_t_due=final_t_due,
                     new_r_due=final_r_due,
                     new_rec_due=final_rec_due,
@@ -1204,6 +1251,7 @@ def _execute_matrix_save(payload: dict) -> dict:
         if updated_names:
             clear_all_caches()
             clear_matrix_widget_keys()
+            st.session_state.pop("_mx_active_fp", None)
         st.write("🧹 تم تحديث الكاش.")
 
         live_info.empty()
@@ -1221,6 +1269,8 @@ def _execute_matrix_save(payload: dict) -> dict:
     ]
     if updated_names:
         details.append(f"✅ **المقالات المعدّلة ({len(updated_names)}):** " + " ، ".join(updated_names))
+    if preserved_notes:
+        details.append("🛡️ **حماية من الاستبدال المتزامن:** " + " ، ".join(preserved_notes))
     if save_errors:
         details.append("❌ **أخطاء الحفظ:** " + " | ".join(save_errors))
     if mail_errs:
@@ -1421,13 +1471,27 @@ def _execute_recorder_upload(payload: dict) -> dict:
                 }
 
             st.write("✅ تم تحويل ورفع الملف الصوتي إلى Google Drive.")
-            prog.progress(0.60, text="2/3 🔗 تحديث رابط الصوت وحالة المهمة...")
+            prog.progress(0.60, text="2/3 🔗 تحديث رابط الصوت وحالة المهمة معاً...")
 
-            live_info.info("🔗 **الخطوة 2 من 3:** حفظ رابط الملف الصوتي وتحديث حالة المقالة...")
-            st.write("2️⃣ تحديث رابط الصوت والحالة في Google Sheets...")
-            update_assignment_audio_link(file_id, file_link)
-            update_assignment_status(file_id, STATUS_REC_COMPLETED)
-            st.write("✅ تم تحديث رابط الصوت وحالة المهمة.")
+            live_info.info("🔗 **الخطوة 2 من 3:** حفظ رابط الملف الصوتي وتحديث حالة المقالة في عملية واحدة...")
+            st.write("2️⃣ تحديث رابط الصوت والحالة في Google Sheets (دفعة ذرّية واحدة)...")
+            sheet_ok, sheet_err = complete_recorder_assignment(file_id, file_link, STATUS_REC_COMPLETED)
+            if not sheet_ok:
+                prog.progress(0.75, text="❌ تعذّر تحديث حالة المهمة في الجدول")
+                live_info.empty()
+                status_box.update(label="❌ تعذّر تحديث حالة المهمة في Google Sheets", state="error", expanded=False)
+                return {
+                    "ok": False,
+                    "level": "error",
+                    "headline": f"❌ تم رفع الملف الصوتي إلى Drive، لكن تعذّر تحديث حالة المهمة في Google Sheets: {sheet_err}",
+                    "details": [
+                        f"🎙️ **المقالة:** {doc_name}",
+                        f"🔗 **رابط الملف المرفوع على Drive:** [الاستماع على Google Drive]({file_link})",
+                        "يرجى إبلاغ المنسّق أو إعادة المحاولة لتسجيل المهمة كمكتملة.",
+                    ],
+                }
+
+            st.write("✅ تم تحديث رابط الصوت وحالة المهمة بنجاح.")
             prog.progress(0.85, text="3/3 📧 إرسال إيميل إشعار للإدارة...")
 
             live_info.info("📧 **الخطوة 3 من 3:** إرسال إشعار للإدارة بجاهزية التسجيل الصوتي...")
