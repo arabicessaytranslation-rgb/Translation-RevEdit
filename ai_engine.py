@@ -98,6 +98,13 @@ _FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400
 _NUM_OR_TIME_RE = re.compile(r"\b\d+(?::\d+)+\b|\b\d{2,}\b")
 _ARABIC_INDIC_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
+# Normalized Arabic written-out equivalents for core 12-Step numbers so natural Arabic isn't flagged
+_ARABIC_WRITTEN_NUMBERS = {
+    "10": ("عشر", "عاشر"),
+    "11": ("احد عشر", "احدي عشر", "حادي عشر", "حاديه عشر"),
+    "12": ("اثنا عشر", "اثني عشر", "اثنتا عشر", "اثنتي عشر", "ثاني عشر", "ثانيه عشر", "ثنتي عشر"),
+}
+
 # ==========================================
 # 2. SYSTEM INSTRUCTIONS (PROMPT-CACHE STABLE)
 # ==========================================
@@ -328,6 +335,14 @@ def _record_error(msg: str, error_sink=None):
         error_sink.append(str(msg))
 
 
+def _merge_failovers(target_sink, local_list):
+    if target_sink is None or not local_list:
+        return
+    for note in local_list:
+        if note and note not in target_sink:
+            target_sink.append(note)
+
+
 def _get_effective_max_workers(total_jobs: int) -> int:
     """Scales I/O worker pool dynamically up to MAX_PARALLEL_WORKERS based on ready buckets."""
     cap = get_active_pool_capacity()
@@ -383,6 +398,38 @@ def _block_has_arabic(block) -> bool:
                 if re.search(r"[\u0600-\u06FF]", str(cell or "")):
                     return True
     return False
+
+
+def _block_is_predominantly_arabic(block) -> bool:
+    if not isinstance(block, dict):
+        txt = str(block or "")
+    elif block.get("table_rows"):
+        txt = mirror_table_rows_to_text(block.get("table_rows"))
+    else:
+        txt = str(block.get("text", ""))
+    ar_chars = len(re.findall(r"[\u0600-\u06FF]", txt))
+    if ar_chars < 4:
+        return False
+    en_chars = len(re.findall(r"[A-Za-z]", txt))
+    return ar_chars >= en_chars
+
+
+def _has_existing_arabic_translation(paras) -> bool:
+    """Distinguishes genuinely translated Drive docs from English docs quoting a stray Arabic word."""
+    blocks = [p for p in (paras or []) if isinstance(p, dict) or str(p or "").strip()]
+    if not blocks:
+        return False
+    sep_idx = next(
+        (idx for idx, p in enumerate(blocks) if isinstance(p, dict) and DOC_SEPARATOR in str(p.get("text", ""))),
+        None,
+    )
+    if sep_idx is not None:
+        return any(_block_has_arabic(p) for p in blocks[:sep_idx])
+
+    predom_ar = sum(1 for p in blocks if _block_is_predominantly_arabic(p))
+    if len(blocks) == 1:
+        return predom_ar == 1
+    return predom_ar >= 2
 
 
 def _segment_has_arabic(seg) -> bool:
@@ -450,6 +497,42 @@ def _is_small_table_rows(table_rows) -> bool:
         return False
     total_words = len(mirror_table_rows_to_text(table_rows).split())
     return total_words <= SMALL_TABLE_MAX_WORDS
+
+
+def _map_batch_items_by_id(raw_items, expected_ids: list[int], value_predicate=None) -> dict[int, dict]:
+    """
+    Maps structured batch items strictly to expected_ids.
+    If an LLM renumbers a later batch sequentially (1..N or 0..N-1) with zero overlap
+    and exact item count match, remaps positionally rather than silently dropping the batch.
+    """
+    if not isinstance(raw_items, list) or not expected_ids:
+        return {}
+    expected_set = set(expected_ids)
+    parsed_valid = []
+    direct_map: dict[int, dict] = {}
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if value_predicate and not value_predicate(item):
+            continue
+        try:
+            iid = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        parsed_valid.append((iid, item))
+        if iid in expected_set and iid not in direct_map:
+            direct_map[iid] = item
+
+    if direct_map:
+        return direct_map
+
+    if len(parsed_valid) == len(expected_ids):
+        raw_ids = [iid for iid, _ in parsed_valid]
+        if raw_ids == list(range(1, len(expected_ids) + 1)) or raw_ids == list(range(0, len(expected_ids))):
+            return {exp_id: item for exp_id, (_, item) in zip(expected_ids, parsed_valid)}
+
+    return {}
 
 
 def _word_inflection_pattern(word: str) -> str:
@@ -547,15 +630,19 @@ def _find_missing_numbers(english_text: str, arabic_text: str) -> list[str]:
     src_nums = list(dict.fromkeys(_NUM_OR_TIME_RE.findall(english_text)))
     if not src_nums:
         return []
-    ar_norm = arabic_text.translate(_ARABIC_INDIC_MAP)
+    ar_norm_digits = arabic_text.translate(_ARABIC_INDIC_MAP)
+    ar_norm_words = _normalize_arabic_for_match(arabic_text)
     missing = []
     for tok in src_nums:
-        if tok in ar_norm:
+        if tok in ar_norm_digits:
             continue
         if ":" in tok:
             lead = tok.split(":")[0]
-            if lead in ar_norm:
+            if lead in ar_norm_digits:
                 continue
+        written_forms = _ARABIC_WRITTEN_NUMBERS.get(tok)
+        if written_forms and any(form in ar_norm_words for form in written_forms):
+            continue
         missing.append(tok)
     return missing
 
@@ -986,6 +1073,27 @@ def diagnose_alignment(paras) -> dict:
     }
 
 
+def _align_chunk_pair(a_chunk: list, e_chunk: list, seg_id: int) -> tuple[list[dict], int]:
+    out = []
+    if len(a_chunk) == len(e_chunk):
+        for ar_p, en_p in zip(a_chunk, e_chunk):
+            out.append(_make_aligned_entry(seg_id, en_p, ar_p))
+            seg_id += 1
+    elif a_chunk and e_chunk:
+        for ar_p, en_p in _align_chunk_proportionally(a_chunk, e_chunk):
+            out.append(_make_aligned_entry(seg_id, en_p, ar_p))
+            seg_id += 1
+    else:
+        for j in range(max(len(a_chunk), len(e_chunk))):
+            out.append(_make_aligned_entry(
+                seg_id,
+                e_chunk[j] if j < len(e_chunk) else None,
+                a_chunk[j] if j < len(a_chunk) else None,
+            ))
+            seg_id += 1
+    return out, seg_id
+
+
 def smart_align(paras):
     arabic_blocks, english_blocks = _partition_arabic_english_blocks(paras)
     ar_chunks, ar_tables = _split_blocks_by_tables(arabic_blocks)
@@ -994,51 +1102,71 @@ def smart_align(paras):
     segments, seg_id = [], 1
     if len(ar_tables) == len(en_tables):
         for idx in range(len(en_chunks)):
-            a_chunk, e_chunk = ar_chunks[idx], en_chunks[idx]
-            if len(a_chunk) == len(e_chunk):
-                for ar_p, en_p in zip(a_chunk, e_chunk):
-                    segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
-                    seg_id += 1
-            elif a_chunk and e_chunk:
-                for ar_p, en_p in _align_chunk_proportionally(a_chunk, e_chunk):
-                    segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
-                    seg_id += 1
-            else:
-                for j in range(max(len(a_chunk), len(e_chunk))):
-                    segments.append(_make_aligned_entry(
-                        seg_id,
-                        e_chunk[j] if j < len(e_chunk) else None,
-                        a_chunk[j] if j < len(a_chunk) else None,
-                    ))
-                    seg_id += 1
+            chunk_entries, seg_id = _align_chunk_pair(ar_chunks[idx], en_chunks[idx], seg_id)
+            segments.extend(chunk_entries)
             if idx < len(en_tables):
                 segments.append(_make_aligned_entry(seg_id, en_tables[idx], ar_tables[idx]))
                 seg_id += 1
         return segments
 
+    # Mismatched table counts (e.g., bullets_fallback converted Arabic tables to bullets):
+    # Slice non-table Arabic blocks proportionally across English table boundaries so paragraphs never jump across tables.
     flat_ar = [b for ch in ar_chunks for b in ch]
-    flat_en = [b for ch in en_chunks for b in ch]
-    paired = _align_chunk_proportionally(flat_ar, flat_en)
-    nt_cur = tbl_cur = 0
+    non_empty_en_indices = [idx for idx, ch in enumerate(en_chunks) if ch]
+    ar_slices: list[list] = [[] for _ in en_chunks]
 
-    for en_b in english_blocks:
-        if _normalize_block_type(en_b) == "table":
+    if flat_ar and non_empty_en_indices:
+        en_chunk_weights = [
+            sum(max(len(str(b.get("text", "")).strip()), 1) for b in ch)
+            for ch in en_chunks
+        ]
+        tot_en_w = float(max(sum(en_chunk_weights), 1))
+        ar_lens = [max(len(str(b.get("text", "")).strip()), 1) for b in flat_ar]
+        tot_ar_w = float(max(sum(ar_lens), 1))
+
+        cum_ar = [0]
+        for ln in ar_lens:
+            cum_ar.append(cum_ar[-1] + ln)
+
+        ar_cursor = 0
+        cum_en_w = 0
+        last_ne_idx = non_empty_en_indices[-1]
+        for pos, c_idx in enumerate(non_empty_en_indices):
+            cum_en_w += en_chunk_weights[c_idx]
+            if c_idx == last_ne_idx:
+                ar_slices[c_idx] = flat_ar[ar_cursor:]
+                ar_cursor = len(flat_ar)
+            else:
+                target_ratio = cum_en_w / tot_en_w
+                remaining_chunks = len(non_empty_en_indices) - pos - 1
+                max_end = max(ar_cursor, len(flat_ar) - remaining_chunks)
+                best_end = ar_cursor
+                best_diff = abs((cum_ar[ar_cursor] / tot_ar_w) - target_ratio)
+                for cand_end in range(ar_cursor + 1, max_end + 1):
+                    diff = abs((cum_ar[cand_end] / tot_ar_w) - target_ratio)
+                    if diff <= best_diff:
+                        best_diff = diff
+                        best_end = cand_end
+                    else:
+                        break
+                if best_end == ar_cursor and ar_cursor < max_end:
+                    best_end = ar_cursor + 1
+                ar_slices[c_idx] = flat_ar[ar_cursor:best_end]
+                ar_cursor = best_end
+    elif flat_ar:
+        ar_slices[0] = flat_ar
+
+    tbl_cur = 0
+    for idx, e_chunk in enumerate(en_chunks):
+        chunk_entries, seg_id = _align_chunk_pair(ar_slices[idx], e_chunk, seg_id)
+        segments.extend(chunk_entries)
+        if idx < len(en_tables):
             ar_t = ar_tables[tbl_cur] if tbl_cur < len(ar_tables) else None
             if ar_t is not None:
                 tbl_cur += 1
-            segments.append(_make_aligned_entry(seg_id, en_b, ar_t))
+            segments.append(_make_aligned_entry(seg_id, en_tables[idx], ar_t))
             seg_id += 1
-        elif nt_cur < len(paired):
-            ar_p, en_p = paired[nt_cur]
-            segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
-            seg_id += 1
-            nt_cur += 1
 
-    while nt_cur < len(paired):
-        ar_p, en_p = paired[nt_cur]
-        segments.append(_make_aligned_entry(seg_id, en_p, ar_p))
-        seg_id += 1
-        nt_cur += 1
     while tbl_cur < len(ar_tables):
         segments.append(_make_aligned_entry(seg_id, None, ar_tables[tbl_cur]))
         seg_id += 1
@@ -1158,6 +1286,7 @@ def _repair_flagged_segments_batch(
     if not flagged_entries:
         return {}, ""
 
+    expected_ids = [int(e["id"]) for e in flagged_entries]
     combined_en = "\n".join(str(e.get("english", "")) for e in flagged_entries)
     micro_glossary = format_micro_glossary(combined_en, glossary_pairs)
     static_prefix = _compose_static_prefix(article_brief, micro_glossary)
@@ -1194,17 +1323,15 @@ def _repair_flagged_segments_batch(
             error_sink=error_sink,
             failover_sink=failover_sink,
         )
-        repaired_map: dict[int, str] = {}
-        for item in parsed.get("items", []):
-            if not isinstance(item, dict):
-                continue
-            try:
-                iid = int(item.get("id"))
-            except (TypeError, ValueError):
-                continue
-            ar_val = _clean_output_text(item.get("arabic_translation", ""))
-            if ar_val:
-                repaired_map[iid] = ar_val
+        mapped = _map_batch_items_by_id(
+            parsed.get("items", []),
+            expected_ids,
+            value_predicate=lambda it: bool(_clean_output_text(it.get("arabic_translation", ""))),
+        )
+        repaired_map = {
+            iid: _clean_output_text(item.get("arabic_translation", ""))
+            for iid, item in mapped.items()
+        }
         return repaired_map, model_label
     except AllProvidersExhaustedError:
         raise
@@ -1331,6 +1458,7 @@ def _translate_table_row_with_ai(
                 is_admin=is_admin,
                 pinned_provider=pinned_provider,
                 failover_sink=failover_sink,
+                propagate_exhaustion=True,
             )
             c_ar = _clean_output_text(_clean_cell_text(cell_res.get("arabic_translation", "")))
             if c_ar:
@@ -1774,6 +1902,7 @@ def translate_with_ai(
     is_admin: bool = False,
     pinned_provider: str = "",
     failover_sink=None,
+    propagate_exhaustion: bool = False,
 ):
     micro_glossary = format_micro_glossary(english, glossary_pairs)
     local_notes = compute_local_glossary_notes(english, glossary_pairs)
@@ -1817,6 +1946,8 @@ def translate_with_ai(
         )
         ar_out = _clean_output_text(parsed.get("arabic_translation", ""))
     except AllProvidersExhaustedError as exc:
+        if propagate_exhaustion:
+            raise
         _record_error(str(exc), error_sink)
         return {"arabic_translation": "", "glossary_notes": "⚠ Error", "model_used": "", "audit_notes": ""}
     except Exception as e:
@@ -1863,6 +1994,7 @@ def translate_with_ai(
                 is_admin=is_admin,
                 pinned_provider=pinned_provider,
                 failover_sink=failover_sink,
+                propagate_exhaustion=propagate_exhaustion,
             )
             rep_ar = _clean_output_text(repaired.get("arabic_translation", ""))
             if rep_ar:
@@ -1894,6 +2026,7 @@ def review_with_ai(
     is_admin: bool = False,
     pinned_provider: str = "",
     failover_sink=None,
+    propagate_exhaustion: bool = False,
 ):
     micro_glossary = format_micro_glossary(english, glossary_pairs)
     static_prefix = _compose_static_prefix(article_brief, micro_glossary)
@@ -1939,6 +2072,8 @@ def review_with_ai(
                 "model_used": m_lbl,
             }
     except AllProvidersExhaustedError as exc:
+        if propagate_exhaustion:
+            raise
         _record_error(str(exc), error_sink)
     except Exception as e:
         _record_error(f"[Review] {e}", error_sink)
@@ -1962,6 +2097,7 @@ def _translate_unified_batch_pass1(
 ) -> tuple[list[dict], str, str]:
     text_blocks = [b for b in batch_blocks if _normalize_block_type(b) != "table"]
     small_tables = [b for b in batch_blocks if _normalize_block_type(b) == "table"]
+    expected_text_ids = [int(b["id"]) for b in text_blocks]
 
     combined_parts = [str(b.get("text") or b.get("english") or "") for b in text_blocks]
     for tb in small_tables:
@@ -2018,15 +2154,14 @@ def _translate_unified_batch_pass1(
                 failover_sink=failover_sink,
             )
             used_model, used_sig = m_lbl, sig
-            for item in parsed.get("items", []):
-                if isinstance(item, dict):
-                    try:
-                        iid = int(item.get("id"))
-                    except (TypeError, ValueError):
-                        continue
-                    ar_val = _clean_output_text(item.get("arabic_translation", ""))
-                    if ar_val:
-                        by_id[iid] = ar_val
+            mapped_items = _map_batch_items_by_id(
+                parsed.get("items", []),
+                expected_text_ids,
+                value_predicate=lambda it: bool(_clean_output_text(it.get("arabic_translation", ""))),
+            )
+            for iid, item in mapped_items.items():
+                by_id[iid] = _clean_output_text(item.get("arabic_translation", ""))
+
             for t_out in parsed.get("tables", []):
                 if isinstance(t_out, dict):
                     try:
@@ -2172,12 +2307,14 @@ def _polish_unified_batch_pass2(
     error_sink=None,
     failover_sink=None,
     split_depth: int = 0,
+    propagate_exhaustion: bool = False,
 ) -> tuple[list[dict], str]:
     if not pass1_segments:
         return [], ""
 
     text_segs = [s for s in pass1_segments if _normalize_block_type(s) != "table"]
     small_tables = [s for s in pass1_segments if _normalize_block_type(s) == "table"]
+    expected_text_ids = [int(s["id"]) for s in text_segs]
 
     combined_parts = [str(s.get("english", "")) for s in text_segs]
     for tb in small_tables:
@@ -2241,16 +2378,15 @@ def _polish_unified_batch_pass2(
             failover_sink=failover_sink,
         )
         used_model = m_lbl
-        for item in parsed.get("items", []):
-            if isinstance(item, dict):
-                try:
-                    iid = int(item.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                pol_val = _clean_output_text(item.get("polished_arabic", ""))
-                if pol_val:
-                    by_id[iid] = pol_val
-                    notes_by_id[iid] = str(item.get("audit_notes", "")).strip()
+        mapped_items = _map_batch_items_by_id(
+            parsed.get("items", []),
+            expected_text_ids,
+            value_predicate=lambda it: bool(_clean_output_text(it.get("polished_arabic", ""))),
+        )
+        for iid, item in mapped_items.items():
+            by_id[iid] = _clean_output_text(item.get("polished_arabic", ""))
+            notes_by_id[iid] = str(item.get("audit_notes", "")).strip()
+
         for t_out in parsed.get("tables", []):
             if isinstance(t_out, dict):
                 try:
@@ -2269,6 +2405,8 @@ def _polish_unified_batch_pass2(
         else:
             _record_error("[Pass2] Output truncated on minimal batch.", error_sink)
     except AllProvidersExhaustedError as exc:
+        if propagate_exhaustion:
+            raise
         _record_error(str(exc), error_sink)
         return pass1_segments, ""
     except Exception as e:
@@ -2281,6 +2419,7 @@ def _polish_unified_batch_pass2(
             exclude_model_signature=exclude_model_signature, system_instruction_override=system_instruction_override,
             is_admin=is_admin, pinned_provider=pinned_provider, error_sink=error_sink,
             failover_sink=failover_sink, split_depth=split_depth + 1,
+            propagate_exhaustion=propagate_exhaustion,
         )
         left_tail = _extract_tail_context(left_out[-1].get("arabic_translation", "")) if left_out else ""
         right_ctx = f"{prev_context}\nImmediately Preceding Arabic Translation: {left_tail}".strip() if left_tail else prev_context
@@ -2289,6 +2428,7 @@ def _polish_unified_batch_pass2(
             exclude_model_signature=exclude_model_signature, system_instruction_override=system_instruction_override,
             is_admin=is_admin, pinned_provider=pinned_provider, error_sink=error_sink,
             failover_sink=failover_sink, split_depth=split_depth + 1,
+            propagate_exhaustion=propagate_exhaustion,
         )
         return left_out + right_out, (right_m or left_m)
 
@@ -2345,6 +2485,8 @@ def _polish_unified_batch_pass2(
                     results_by_id[sid]["model_used"] = rep_m or results_by_id[sid]["model_used"]
         except AllProvidersExhaustedError as exc:
             _record_error(str(exc), error_sink)
+            if propagate_exhaustion:
+                raise
 
     for tb in small_tables:
         tid = int(tb["id"])
@@ -2379,7 +2521,8 @@ def _polish_unified_batch_pass2(
                     if fb_model:
                         t_model = fb_model
             except AllProvidersExhaustedError:
-                pass
+                if propagate_exhaustion:
+                    raise
 
         mirrored = mirror_table_rows_to_text(final_rows)
         t_seg = {
@@ -2418,6 +2561,7 @@ def _review_unified_batch(
 ) -> tuple[list[dict], str]:
     text_drafts = [d for d in batch_drafts if _normalize_block_type(d) != "table"]
     small_tables = [d for d in batch_drafts if _normalize_block_type(d) == "table"]
+    expected_text_ids = [int(d["id"]) for d in text_drafts]
 
     combined_parts = [str(d.get("english", "")) for d in text_drafts]
     for tb in small_tables:
@@ -2477,14 +2621,11 @@ def _review_unified_batch(
             failover_sink=failover_sink,
         )
         used_model = m_lbl
-        for item in parsed.get("items", []):
-            if isinstance(item, dict):
-                try:
-                    iid = int(item.get("id"))
-                except (TypeError, ValueError):
-                    continue
-                if _clean_output_text(item.get("suggested_arabic", "")):
-                    by_id[iid] = item
+        by_id = _map_batch_items_by_id(
+            parsed.get("items", []),
+            expected_text_ids,
+            value_predicate=lambda it: bool(_clean_output_text(it.get("suggested_arabic", ""))),
+        )
         for t_out in parsed.get("tables", []):
             if isinstance(t_out, dict):
                 try:
@@ -2666,7 +2807,7 @@ def run_translator_ai_pipeline(
     failover_sink=None,
 ):
     if not skip_drive_import:
-        if any(_block_has_arabic(p) for p in (paras or [])):
+        if _has_existing_arabic_translation(paras):
             imported = import_existing_drive_translation(paras, glossary_pairs)
             if on_batch_done:
                 on_batch_done(1, 1, "Imported from Drive")
@@ -2767,76 +2908,96 @@ def run_translator_ai_pipeline(
 
     def _run_p1(b_idx: int, batch: list[dict]):
         if exhausted_event.is_set():
-            return b_idx, [_empty_placeholder(b) for b in batch], "", "", []
+            return b_idx, [_empty_placeholder(b) for b in batch], "", "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         prev_ctx = _build_batch_read_only_context(batches, b_idx, lambda x: x.get("text", ""))
         try:
             out, m_lbl, sig = _translate_unified_batch_pass1(
                 batch, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
                 is_admin=is_admin, pinned_provider=pinned_provider, error_sink=local_errs,
-                failover_sink=failover_sink,
+                failover_sink=local_fovers,
             )
-            return b_idx, out, m_lbl, sig, local_errs
+            return b_idx, out, m_lbl, sig, local_errs, local_fovers
         except AllProvidersExhaustedError as exc:
             exhausted_event.set()
             local_errs.append(str(exc))
-            return b_idx, [_empty_placeholder(b) for b in batch], "", "", local_errs
+            return b_idx, [_empty_placeholder(b) for b in batch], "", "", local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[Pass1Worker] {exc}")
+            return b_idx, [_empty_placeholder(b) for b in batch], "", "", local_errs, local_fovers
 
     def _run_p2(b_idx: int, p1_chunk: list[dict], prev_ar_tail: str, p1_sig: str):
         if exhausted_event.is_set() or not any(_segment_has_arabic(s) for s in (p1_chunk or [])):
-            return b_idx, p1_chunk, "", []
+            return b_idx, p1_chunk, "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         prev_ctx = _build_batch_read_only_context(
             batches, b_idx, lambda x: x.get("text", ""), prev_arabic_tail=prev_ar_tail
         )
-        p2_out, m_lbl = _polish_unified_batch_pass2(
-            p1_chunk, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
-            exclude_model_signature=p1_sig, is_admin=is_admin,
-            pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
-        )
-        return b_idx, p2_out, m_lbl, local_errs
+        try:
+            p2_out, m_lbl = _polish_unified_batch_pass2(
+                p1_chunk, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
+                exclude_model_signature=p1_sig, is_admin=is_admin,
+                pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=local_fovers,
+                propagate_exhaustion=True,
+            )
+            return b_idx, p2_out, m_lbl, local_errs, local_fovers
+        except AllProvidersExhaustedError as exc:
+            exhausted_event.set()
+            local_errs.append(str(exc))
+            return b_idx, p1_chunk, "", local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[Pass2Worker] {exc}")
+            return b_idx, p1_chunk, "", local_errs, local_fovers
 
     def _run_large_tbl(tbl_blk: dict):
         if exhausted_event.is_set():
-            return _empty_placeholder(tbl_blk), "", []
+            return _empty_placeholder(tbl_blk), "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         tid = tbl_blk["id"]
         prev_ctx = ""
         if tid > 1:
             tail = _extract_tail_context(indexed_blocks[tid - 2].get("text", ""))
             if tail:
                 prev_ctx = f"Immediately Preceding English Context: {tail}"
-        res = translate_table_with_ai(
-            table_rows=tbl_blk.get("table_rows") or [], glossary_pairs=glossary_pairs,
-            error_sink=local_errs, article_brief=article_brief, prev_context=prev_ctx,
-            auto_polish=auto_polish, is_admin=is_admin, pinned_provider=pinned_provider,
-            failover_sink=failover_sink,
-        )
-        mirrored_ar = res.get("user_arabic", "")
-        seg = {
-            "id": tid, "block_type": "table",
-            "english": tbl_blk.get("text", "") or mirror_table_rows_to_text(res.get("table_rows") or []),
-            "table_rows": res.get("table_rows") or tbl_blk.get("table_rows") or [],
-            "arabic_table_rows": res.get("arabic_table_rows") or [],
-            "user_table_rows": res.get("user_table_rows") or [],
-            "num_rows": tbl_blk.get("num_rows", len(res.get("table_rows") or [])),
-            "num_cols": tbl_blk.get("num_cols", max((len(r) for r in (res.get("table_rows") or [])), default=0)),
-            "has_merged_cells": bool(tbl_blk.get("has_merged_cells", False)),
-            "arabic_translation": mirrored_ar, "user_arabic": mirrored_ar,
-            "glossary_notes": res.get("glossary_notes", "None"), "is_approved": False,
-        }
-        if res.get("audit_notes"):
-            seg["audit_notes"] = res["audit_notes"]
-        return seg, res.get("model_used", ""), local_errs
+        try:
+            res = translate_table_with_ai(
+                table_rows=tbl_blk.get("table_rows") or [], glossary_pairs=glossary_pairs,
+                error_sink=local_errs, article_brief=article_brief, prev_context=prev_ctx,
+                auto_polish=auto_polish, is_admin=is_admin, pinned_provider=pinned_provider,
+                failover_sink=local_fovers,
+            )
+            mirrored_ar = res.get("user_arabic", "")
+            seg = {
+                "id": tid, "block_type": "table",
+                "english": tbl_blk.get("text", "") or mirror_table_rows_to_text(res.get("table_rows") or []),
+                "table_rows": res.get("table_rows") or tbl_blk.get("table_rows") or [],
+                "arabic_table_rows": res.get("arabic_table_rows") or [],
+                "user_table_rows": res.get("user_table_rows") or [],
+                "num_rows": tbl_blk.get("num_rows", len(res.get("table_rows") or [])),
+                "num_cols": tbl_blk.get("num_cols", max((len(r) for r in (res.get("table_rows") or [])), default=0)),
+                "has_merged_cells": bool(tbl_blk.get("has_merged_cells", False)),
+                "arabic_translation": mirrored_ar, "user_arabic": mirrored_ar,
+                "glossary_notes": res.get("glossary_notes", "None"), "is_approved": False,
+            }
+            if res.get("audit_notes"):
+                seg["audit_notes"] = res["audit_notes"]
+            return seg, res.get("model_used", ""), local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[LargeTableWorker] {exc}")
+            return _empty_placeholder(tbl_blk), "", local_errs, local_fovers
 
     total_initial_jobs = total_batches + total_large_tables
     max_workers = _get_effective_max_workers(total_initial_jobs)
 
     if max_workers <= 1 or total_initial_jobs <= 1:
         for b_idx, batch in enumerate(batches):
-            _, out, m_lbl, sig, errs = _run_p1(b_idx, batch)
+            _, out, m_lbl, sig, errs, fovers = _run_p1(b_idx, batch)
             pass1_chunks[b_idx], pass1_sigs[b_idx] = out, sig
             _note_model(m_lbl)
+            _merge_failovers(failover_sink, fovers)
             for e in errs:
                 _record_error(e, error_sink)
             completed += 1
@@ -2845,9 +3006,10 @@ def run_translator_ai_pipeline(
 
             if auto_polish:
                 if not exhausted_event.is_set() and any(_segment_has_arabic(s) for s in (out or [])):
-                    _, p2_out, p2_lbl, p2_errs = _run_p2(b_idx, out or [], _get_prev_arabic_tail(b_idx), sig)
+                    _, p2_out, p2_lbl, p2_errs, p2_fovers = _run_p2(b_idx, out or [], _get_prev_arabic_tail(b_idx), sig)
                     final_chunks[b_idx] = p2_out
                     _note_model(p2_lbl)
+                    _merge_failovers(failover_sink, p2_fovers)
                     for e in p2_errs:
                         _record_error(e, error_sink)
                     completed += 1
@@ -2862,9 +3024,10 @@ def run_translator_ai_pipeline(
                 final_chunks[b_idx] = out
 
         for tb in large_table_blocks:
-            t_seg, m_lbl, errs = _run_large_tbl(tb)
+            t_seg, m_lbl, errs, fovers = _run_large_tbl(tb)
             large_table_map[t_seg["id"]] = t_seg
             _note_model(m_lbl)
+            _merge_failovers(failover_sink, fovers)
             for e in errs:
                 _record_error(e, error_sink)
             completed += 1
@@ -2884,9 +3047,10 @@ def run_translator_ai_pipeline(
                 for fut in done_futs:
                     kind, _ = pending.pop(fut)
                     if kind == "pass1":
-                        b_idx, out, m_lbl, sig, errs = fut.result()
+                        b_idx, out, m_lbl, sig, errs, fovers = fut.result()
                         pass1_chunks[b_idx], pass1_sigs[b_idx] = out, sig
                         _note_model(m_lbl)
+                        _merge_failovers(failover_sink, fovers)
                         for e in errs:
                             _record_error(e, error_sink)
                         completed += 1
@@ -2907,9 +3071,10 @@ def run_translator_ai_pipeline(
                             final_chunks[b_idx] = out
 
                     elif kind == "pass2":
-                        b_idx, p2_out, p2_lbl, p2_errs = fut.result()
+                        b_idx, p2_out, p2_lbl, p2_errs, p2_fovers = fut.result()
                         final_chunks[b_idx] = p2_out
                         _note_model(p2_lbl)
+                        _merge_failovers(failover_sink, p2_fovers)
                         for e in p2_errs:
                             _record_error(e, error_sink)
                         completed += 1
@@ -2917,9 +3082,10 @@ def run_translator_ai_pipeline(
                             on_batch_done(completed, total_steps, p2_lbl)
 
                     else:
-                        t_seg, m_lbl, errs = fut.result()
+                        t_seg, m_lbl, errs, fovers = fut.result()
                         large_table_map[t_seg["id"]] = t_seg
                         _note_model(m_lbl)
+                        _merge_failovers(failover_sink, fovers)
                         for e in errs:
                             _record_error(e, error_sink)
                         completed += 1
@@ -2974,7 +3140,7 @@ def run_reviewer_ai_pipeline(
         _record_error("لا يوجد أي مزود ذكاء اصطناعي مفعّل في Streamlit Secrets.", error_sink)
         return []
 
-    has_arabic = any(_block_has_arabic(p) for p in (paras or []))
+    has_arabic = _has_existing_arabic_translation(paras)
     draft_segments = []
 
     if not has_arabic:
@@ -2987,9 +3153,10 @@ def run_reviewer_ai_pipeline(
             )
         for idx, seg in enumerate(source_segs or []):
             btype = _normalize_block_type(seg)
+            ar_val = str(seg.get("user_arabic", "") or "").strip()
             item = {
                 "id": seg.get("id", idx + 1), "block_type": btype,
-                "english": seg.get("english", ""), "arabic": seg.get("user_arabic", ""),
+                "english": seg.get("english", ""), "arabic": ar_val,
                 "glossary_notes": seg.get("glossary_notes", ""),
             }
             if btype == "table":
@@ -3000,6 +3167,8 @@ def run_reviewer_ai_pipeline(
                 item["has_merged_cells"] = bool(seg.get("has_merged_cells", False))
                 if item["arabic_table_rows"] and not item["arabic"]:
                     item["arabic"] = mirror_table_rows_to_text(item["arabic_table_rows"])
+            elif not ar_val:
+                item["_fill_failed"] = True
             draft_segments.append(item)
     else:
         aligned = smart_align(paras)
@@ -3062,39 +3231,23 @@ def run_reviewer_ai_pipeline(
                         "has_merged_cells": bool(s.get("has_merged_cells", False)),
                         "glossary_notes": "",
                     })
-            elif s.get("arabic") and s.get("arabic") != "[MISSING ARABIC TRANSLATION]":
-                draft_segments.append({
-                    "id": s["id"], "block_type": btype,
-                    "english": s.get("english", ""), "arabic": s.get("arabic", ""), "glossary_notes": "",
-                })
+            else:
+                ar_text = str(s.get("arabic", "") or "").strip()
+                eng_text = str(s.get("english", "") or "").strip()
+                if ar_text and ar_text != "[MISSING ARABIC TRANSLATION]":
+                    draft_segments.append({
+                        "id": s["id"], "block_type": btype,
+                        "english": eng_text, "arabic": ar_text, "glossary_notes": "",
+                    })
+                elif eng_text and eng_text != "[MISSING ENGLISH SOURCE]":
+                    # Preserve unfilled paragraphs explicitly so they never silently vanish from Reviewer workspace
+                    draft_segments.append({
+                        "id": s["id"], "block_type": btype,
+                        "english": eng_text, "arabic": "", "glossary_notes": "", "_fill_failed": True,
+                    })
 
     if not draft_segments:
         return []
-
-    inline_drafts, large_table_drafts = [], []
-    for d in draft_segments:
-        if _normalize_block_type(d) == "table" and not _is_small_table_rows(d.get("table_rows") or []):
-            large_table_drafts.append(d)
-        else:
-            inline_drafts.append(d)
-
-    max_w_rev, max_b_rev = _get_batch_budget_for_role("review", pinned_provider=pinned_provider)
-    rev_batches = _build_unified_batches(inline_drafts, max_w_rev, max_b_rev)
-    total_jobs = max(len(rev_batches) + len(large_table_drafts), 1)
-
-    article_brief = ""
-    if len(rev_batches) >= 2 or large_table_drafts:
-        if on_batch_done:
-            on_batch_done(0, total_jobs, "تحليل سياق المقالة...")
-        article_brief = extract_article_brief(
-            [d.get("english", "") for d in draft_segments],
-            error_sink=error_sink, pinned_provider=pinned_provider, failover_sink=failover_sink,
-        )
-
-    exhausted_event = threading.Event()
-    ordered_outputs: list[Optional[list[dict]]] = [None] * len(rev_batches)
-    table_rev_map: dict[int, dict] = {}
-    completed = 0
 
     def _fallback_unreviewed(d: dict) -> dict:
         btype = _normalize_block_type(d)
@@ -3120,69 +3273,108 @@ def run_reviewer_ai_pipeline(
             "suggested_arabic": orig_ar, "reasoning": "⚠ Error", "user_arabic": orig_ar, "is_approved": False,
         }
 
+    inline_drafts, large_table_drafts = [], []
+    failed_fill_map: dict[int, dict] = {}
+    for d in draft_segments:
+        if d.get("_fill_failed"):
+            failed_fill_map[int(d["id"])] = _fallback_unreviewed(d)
+        elif _normalize_block_type(d) == "table" and not _is_small_table_rows(d.get("table_rows") or []):
+            large_table_drafts.append(d)
+        else:
+            inline_drafts.append(d)
+
+    max_w_rev, max_b_rev = _get_batch_budget_for_role("review", pinned_provider=pinned_provider)
+    rev_batches = _build_unified_batches(inline_drafts, max_w_rev, max_b_rev)
+    total_jobs = max(len(rev_batches) + len(large_table_drafts), 1)
+
+    article_brief = ""
+    if len(rev_batches) >= 2 or large_table_drafts:
+        if on_batch_done:
+            on_batch_done(0, total_jobs, "تحليل سياق المقالة...")
+        article_brief = extract_article_brief(
+            [d.get("english", "") for d in draft_segments],
+            error_sink=error_sink, pinned_provider=pinned_provider, failover_sink=failover_sink,
+        )
+
+    exhausted_event = threading.Event()
+    ordered_outputs: list[Optional[list[dict]]] = [None] * len(rev_batches)
+    table_rev_map: dict[int, dict] = {}
+    completed = 0
+
     def _run_rev_batch(b_idx: int, r_batch: list[dict]):
         if exhausted_event.is_set():
-            return b_idx, [_fallback_unreviewed(d) for d in r_batch], "", []
+            return b_idx, [_fallback_unreviewed(d) for d in r_batch], "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         prev_tail = _extract_tail_context(rev_batches[b_idx - 1][-1].get("arabic", "")) if (b_idx > 0 and rev_batches[b_idx - 1]) else ""
         prev_ctx = _build_batch_read_only_context(rev_batches, b_idx, lambda x: x.get("english", ""), prev_arabic_tail=prev_tail)
         try:
             out, m_lbl = _review_unified_batch(
                 r_batch, glossary_pairs, article_brief=article_brief, prev_context=prev_ctx,
-                pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
+                pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=local_fovers,
             )
-            return b_idx, out, m_lbl, local_errs
+            return b_idx, out, m_lbl, local_errs, local_fovers
         except AllProvidersExhaustedError as exc:
             exhausted_event.set()
             local_errs.append(str(exc))
-            return b_idx, [_fallback_unreviewed(d) for d in r_batch], "", local_errs
+            return b_idx, [_fallback_unreviewed(d) for d in r_batch], "", local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[ReviewWorker] {exc}")
+            return b_idx, [_fallback_unreviewed(d) for d in r_batch], "", local_errs, local_fovers
 
     def _run_rev_tbl(t_seg: dict):
         if exhausted_event.is_set():
-            return _fallback_unreviewed(t_seg), "", []
+            return _fallback_unreviewed(t_seg), "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         src_rows = t_seg.get("table_rows") or []
         orig_rows = t_seg.get("arabic_table_rows") or []
-        res = review_table_with_ai(
-            src_rows=src_rows, orig_ar_rows=orig_rows, glossary_pairs=glossary_pairs,
-            error_sink=local_errs, article_brief=article_brief, pinned_provider=pinned_provider,
-            failover_sink=failover_sink,
-        )
-        orig_f = res.get("original_table_rows") or orig_rows
-        sug_f = res.get("suggested_table_rows") or orig_f
-        user_f = res.get("user_table_rows") or [list(r) for r in sug_f]
-        status = _normalize_review_status(res.get("status", "minor_edits"))
-        notes_suffix = f" | {t_seg.get('glossary_notes', '')}" if t_seg.get("glossary_notes") else ""
-        out_seg = {
-            "id": int(t_seg.get("id", 0)), "block_type": "table", "status": status,
-            "english": t_seg.get("english", "") or mirror_table_rows_to_text(src_rows),
-            "table_rows": src_rows, "original_table_rows": orig_f,
-            "suggested_table_rows": sug_f, "user_table_rows": user_f,
-            "num_rows": t_seg.get("num_rows", len(src_rows)),
-            "num_cols": t_seg.get("num_cols", max((len(r) for r in src_rows), default=0)),
-            "has_merged_cells": bool(t_seg.get("has_merged_cells", False)),
-            "original_arabic": mirror_table_rows_to_text(orig_f),
-            "suggested_arabic": mirror_table_rows_to_text(sug_f),
-            "user_arabic": mirror_table_rows_to_text(user_f),
-            "reasoning": res.get("reasoning", "") + notes_suffix,
-            "is_approved": status == "perfect" and _table_rows_all_complete(src_rows, user_f),
-        }
-        return out_seg, res.get("model_used", ""), local_errs
+        try:
+            res = review_table_with_ai(
+                src_rows=src_rows, orig_ar_rows=orig_rows, glossary_pairs=glossary_pairs,
+                error_sink=local_errs, article_brief=article_brief, pinned_provider=pinned_provider,
+                failover_sink=local_fovers,
+            )
+            orig_f = res.get("original_table_rows") or orig_rows
+            sug_f = res.get("suggested_table_rows") or orig_f
+            user_f = res.get("user_table_rows") or [list(r) for r in sug_f]
+            status = _normalize_review_status(res.get("status", "minor_edits"))
+            notes_suffix = f" | {t_seg.get('glossary_notes', '')}" if t_seg.get("glossary_notes") else ""
+            out_seg = {
+                "id": int(t_seg.get("id", 0)), "block_type": "table", "status": status,
+                "english": t_seg.get("english", "") or mirror_table_rows_to_text(src_rows),
+                "table_rows": src_rows, "original_table_rows": orig_f,
+                "suggested_table_rows": sug_f, "user_table_rows": user_f,
+                "num_rows": t_seg.get("num_rows", len(src_rows)),
+                "num_cols": t_seg.get("num_cols", max((len(r) for r in src_rows), default=0)),
+                "has_merged_cells": bool(t_seg.get("has_merged_cells", False)),
+                "original_arabic": mirror_table_rows_to_text(orig_f),
+                "suggested_arabic": mirror_table_rows_to_text(sug_f),
+                "user_arabic": mirror_table_rows_to_text(user_f),
+                "reasoning": res.get("reasoning", "") + notes_suffix,
+                "is_approved": status == "perfect" and _table_rows_all_complete(src_rows, user_f),
+            }
+            return out_seg, res.get("model_used", ""), local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[ReviewTableWorker] {exc}")
+            return _fallback_unreviewed(t_seg), "", local_errs, local_fovers
 
     max_workers = _get_effective_max_workers(total_jobs)
 
     if max_workers <= 1 or total_jobs == 1:
         for idx, rb in enumerate(rev_batches):
-            _, out, m_lbl, errs = _run_rev_batch(idx, rb)
+            _, out, m_lbl, errs, fovers = _run_rev_batch(idx, rb)
             ordered_outputs[idx] = out
+            _merge_failovers(failover_sink, fovers)
             for e in errs:
                 _record_error(e, error_sink)
             completed += 1
             if on_batch_done:
                 on_batch_done(completed, total_jobs, m_lbl)
         for ts in large_table_drafts:
-            t_out, m_lbl, errs = _run_rev_tbl(ts)
+            t_out, m_lbl, errs, fovers = _run_rev_tbl(ts)
             table_rev_map[t_out["id"]] = t_out
+            _merge_failovers(failover_sink, fovers)
             for e in errs:
                 _record_error(e, error_sink)
             completed += 1
@@ -3196,18 +3388,19 @@ def run_reviewer_ai_pipeline(
             for fut in as_completed(futs):
                 kind, _ = futs[fut]
                 if kind == "text":
-                    b_idx, out, m_lbl, errs = fut.result()
+                    b_idx, out, m_lbl, errs, fovers = fut.result()
                     ordered_outputs[b_idx] = out
                 else:
-                    t_out, m_lbl, errs = fut.result()
+                    t_out, m_lbl, errs, fovers = fut.result()
                     table_rev_map[t_out["id"]] = t_out
+                _merge_failovers(failover_sink, fovers)
                 for e in errs:
                     _record_error(e, error_sink)
                 completed += 1
                 if on_batch_done:
                     on_batch_done(completed, total_jobs, m_lbl)
 
-    by_id: dict[int, dict] = {}
+    by_id: dict[int, dict] = dict(failed_fill_map)
     for chunk in ordered_outputs:
         for seg in chunk or []:
             by_id[int(seg["id"])] = seg
@@ -3268,26 +3461,32 @@ def retry_incomplete_segments(
 
         def _run_retry_batch(rb: list[dict]):
             if exhausted_event.is_set():
-                return rb, [], "", [], True
+                return rb, [], "", [], [], True
             local_errs: list[str] = []
+            local_fovers: list[str] = []
             try:
                 p1_out, m1, sig1 = _translate_unified_batch_pass1(
                     rb, glossary_pairs, article_brief=article_brief,
-                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
+                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=local_fovers,
                 )
                 p2_out, m2 = _polish_unified_batch_pass2(
                     p1_out, glossary_pairs, article_brief=article_brief, exclude_model_signature=sig1,
-                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=failover_sink,
+                    pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=local_fovers,
+                    propagate_exhaustion=True,
                 )
-                return rb, p2_out, (m2 or m1), local_errs, False
+                return rb, p2_out, (m2 or m1), local_errs, local_fovers, False
             except AllProvidersExhaustedError as exc:
                 exhausted_event.set()
                 local_errs.append(str(exc))
-                return rb, [], "", local_errs, True
+                return rb, [], "", local_errs, local_fovers, True
+            except Exception as exc:
+                local_errs.append(f"[RetryBatchWorker] {exc}")
+                return rb, [], "", local_errs, local_fovers, False
 
         if max_workers <= 1 or len(retry_batches) <= 1:
             for rb in retry_batches:
-                _, p2_out, used_m, errs, hit_exhausted = _run_retry_batch(rb)
+                _, p2_out, used_m, errs, fovers, hit_exhausted = _run_retry_batch(rb)
+                _merge_failovers(failover_sink, fovers)
                 for e in errs:
                     _record_error(e, error_sink)
                 if hit_exhausted:
@@ -3305,7 +3504,8 @@ def retry_incomplete_segments(
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futs = [executor.submit(_run_retry_batch, rb) for rb in retry_batches]
                 for fut in as_completed(futs):
-                    rb, p2_out, used_m, errs, _ = fut.result()
+                    rb, p2_out, used_m, errs, fovers, _ = fut.result()
+                    _merge_failovers(failover_sink, fovers)
                     for e in errs:
                         _record_error(e, error_sink)
                     for res_seg in p2_out:
@@ -3319,6 +3519,120 @@ def retry_incomplete_segments(
                         on_step_done(min(done_steps, total_missing), total_missing, used_m)
             if exhausted_event.is_set():
                 return segments
+        remaining = table_missing
+
+    elif mode != "Translator Mode" and len(text_missing) >= 2:
+        # Batched parallel retry for Reviewer Mode (first fills any missing originals, then batch-reviews)
+        need_orig_blocks = []
+        for idx in text_missing:
+            orig_ar = str(segments[idx].get("original_arabic", "") or "").strip()
+            if not orig_ar or orig_ar == "[MISSING ARABIC TRANSLATION]":
+                need_orig_blocks.append({
+                    "id": int(segments[idx].get("id", idx + 1)),
+                    "block_type": _normalize_block_type(segments[idx]),
+                    "text": segments[idx].get("english", ""),
+                    "_orig_idx": idx,
+                })
+
+        if need_orig_blocks:
+            max_w_tr, max_b_tr = _get_batch_budget_for_role("pass1", pinned_provider=pinned_provider)
+            orig_idx_by_id = {b["id"]: b["_orig_idx"] for b in need_orig_blocks}
+            for tr_b in _build_unified_batches(need_orig_blocks, max_w_tr, max_b_tr):
+                try:
+                    tr_out, _, _ = _translate_unified_batch_pass1(
+                        tr_b, glossary_pairs, article_brief=article_brief,
+                        pinned_provider=pinned_provider, error_sink=error_sink, failover_sink=failover_sink,
+                    )
+                    for res_seg in tr_out:
+                        orig_i = orig_idx_by_id.get(int(res_seg["id"]))
+                        if orig_i is not None and res_seg.get("arabic_translation"):
+                            segments[orig_i]["original_arabic"] = res_seg["arabic_translation"]
+                except AllProvidersExhaustedError as exc:
+                    _record_error(str(exc), error_sink)
+                    return segments
+
+        rev_retry_drafts = []
+        rev_idx_by_id = {}
+        for idx in text_missing:
+            orig_ar = str(segments[idx].get("original_arabic", "") or "").strip()
+            if orig_ar and orig_ar != "[MISSING ARABIC TRANSLATION]":
+                sid = int(segments[idx].get("id", idx + 1))
+                rev_idx_by_id[sid] = idx
+                rev_retry_drafts.append({
+                    "id": sid,
+                    "block_type": _normalize_block_type(segments[idx]),
+                    "english": segments[idx].get("english", ""),
+                    "arabic": orig_ar,
+                    "glossary_notes": "",
+                })
+
+        if rev_retry_drafts:
+            max_w_rev, max_b_rev = _get_batch_budget_for_role("review", pinned_provider=pinned_provider)
+            rev_retry_batches = _build_unified_batches(rev_retry_drafts, max_w_rev, max_b_rev)
+            max_workers = _get_effective_max_workers(len(rev_retry_batches))
+            exhausted_event = threading.Event()
+
+            def _run_rev_retry_batch(rb: list[dict]):
+                if exhausted_event.is_set():
+                    return rb, [], "", [], [], True
+                local_errs: list[str] = []
+                local_fovers: list[str] = []
+                try:
+                    out, m_lbl = _review_unified_batch(
+                        rb, glossary_pairs, article_brief=article_brief,
+                        pinned_provider=pinned_provider, error_sink=local_errs, failover_sink=local_fovers,
+                    )
+                    return rb, out, m_lbl, local_errs, local_fovers, False
+                except AllProvidersExhaustedError as exc:
+                    exhausted_event.set()
+                    local_errs.append(str(exc))
+                    return rb, [], "", local_errs, local_fovers, True
+                except Exception as exc:
+                    local_errs.append(f"[RetryReviewWorker] {exc}")
+                    return rb, [], "", local_errs, local_fovers, False
+
+            def _apply_rev_retry(out_segs):
+                for res_seg in out_segs:
+                    orig_i = rev_idx_by_id.get(int(res_seg["id"]))
+                    if orig_i is None:
+                        continue
+                    suggested = str(res_seg.get("suggested_arabic", "") or "").strip()
+                    if suggested and res_seg.get("reasoning") != "⚠ Error":
+                        status = _normalize_review_status(res_seg.get("status", "minor_edits"))
+                        segments[orig_i].update({
+                            "status": status,
+                            "suggested_arabic": suggested,
+                            "reasoning": res_seg.get("reasoning", ""),
+                            "user_arabic": suggested,
+                            "is_approved": status == "perfect",
+                        })
+
+            if max_workers <= 1 or len(rev_retry_batches) <= 1:
+                for rb in rev_retry_batches:
+                    _, out, used_m, errs, fovers, hit_exhausted = _run_rev_retry_batch(rb)
+                    _merge_failovers(failover_sink, fovers)
+                    for e in errs:
+                        _record_error(e, error_sink)
+                    if hit_exhausted:
+                        return segments
+                    _apply_rev_retry(out)
+                    done_steps += len(rb)
+                    if on_step_done:
+                        on_step_done(min(done_steps, total_missing), total_missing, used_m)
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futs = [executor.submit(_run_rev_retry_batch, rb) for rb in rev_retry_batches]
+                    for fut in as_completed(futs):
+                        rb, out, used_m, errs, fovers, _ = fut.result()
+                        _merge_failovers(failover_sink, fovers)
+                        for e in errs:
+                            _record_error(e, error_sink)
+                        _apply_rev_retry(out)
+                        done_steps += len(rb)
+                        if on_step_done:
+                            on_step_done(min(done_steps, total_missing), total_missing, used_m)
+                if exhausted_event.is_set():
+                    return segments
         remaining = table_missing
     else:
         remaining = missing
@@ -3413,11 +3727,16 @@ def retry_incomplete_segments(
                         "is_approved": (status == "perfect") and _table_rows_all_complete(src_rows, user_f),
                     })
         elif mode == "Translator Mode":
-            retry_res = translate_with_ai(
-                eng_text, glossary_pairs, error_sink=error_sink, article_brief=article_brief,
-                prev_context=prev_ctx, auto_polish=True, block_type=btype,
-                pinned_provider=pinned_provider, failover_sink=failover_sink,
-            )
+            try:
+                retry_res = translate_with_ai(
+                    eng_text, glossary_pairs, error_sink=error_sink, article_brief=article_brief,
+                    prev_context=prev_ctx, auto_polish=True, block_type=btype,
+                    pinned_provider=pinned_provider, failover_sink=failover_sink,
+                    propagate_exhaustion=True,
+                )
+            except AllProvidersExhaustedError as exc:
+                _record_error(str(exc), error_sink)
+                return segments
             ar_txt = retry_res.get("arabic_translation", "").strip()
             used_m = retry_res.get("model_used", "")
             if ar_txt:
@@ -3425,21 +3744,31 @@ def retry_incomplete_segments(
                 item["user_arabic"] = ar_txt
                 item["glossary_notes"] = retry_res.get("glossary_notes", "")
         else:
-            orig_ar = str(item.get("original_arabic", "")).strip()
-            if not orig_ar:
-                tr_res = translate_with_ai(
-                    eng_text, glossary_pairs, error_sink=error_sink, article_brief=article_brief,
-                    prev_context=prev_ctx, auto_polish=False, block_type=btype,
-                    pinned_provider=pinned_provider, failover_sink=failover_sink,
-                )
+            orig_ar = str(item.get("original_arabic", "") or "").strip()
+            if not orig_ar or orig_ar == "[MISSING ARABIC TRANSLATION]":
+                try:
+                    tr_res = translate_with_ai(
+                        eng_text, glossary_pairs, error_sink=error_sink, article_brief=article_brief,
+                        prev_context=prev_ctx, auto_polish=False, block_type=btype,
+                        pinned_provider=pinned_provider, failover_sink=failover_sink,
+                        propagate_exhaustion=True,
+                    )
+                except AllProvidersExhaustedError as exc:
+                    _record_error(str(exc), error_sink)
+                    return segments
                 orig_ar = tr_res.get("arabic_translation", "").strip()
                 item["original_arabic"] = orig_ar
-            if orig_ar:
-                rev_res = review_with_ai(
-                    eng_text, orig_ar, glossary_pairs, error_sink=error_sink,
-                    article_brief=article_brief, prev_context=prev_ctx,
-                    pinned_provider=pinned_provider, failover_sink=failover_sink,
-                )
+            if orig_ar and orig_ar != "[MISSING ARABIC TRANSLATION]":
+                try:
+                    rev_res = review_with_ai(
+                        eng_text, orig_ar, glossary_pairs, error_sink=error_sink,
+                        article_brief=article_brief, prev_context=prev_ctx,
+                        pinned_provider=pinned_provider, failover_sink=failover_sink,
+                        propagate_exhaustion=True,
+                    )
+                except AllProvidersExhaustedError as exc:
+                    _record_error(str(exc), error_sink)
+                    return segments
                 suggested = rev_res.get("suggested_arabic", "").strip() or orig_ar
                 used_m = rev_res.get("model_used", "")
                 status = _normalize_review_status(rev_res.get("status", "minor_edits"))
@@ -3591,6 +3920,8 @@ def deep_polish_admin_segments(
         )
         if on_batch_done:
             on_batch_done(1, 1, pol.get("model_used", ""))
+        if not pol.get("model_used"):
+            return {"ok": False, "error": errs[-1] if errs else "تعذّر تعميق الصياغة من مزودي الذكاء الاصطناعي."}
         final_ar = _safe_select_polished(seg.get("english", ""), seg.get("arabic", ""), pol.get("polished_arabic", ""), active_glossary)
         return {
             "ok": True,
@@ -3623,29 +3954,43 @@ def deep_polish_admin_segments(
     batch_results: list[Optional[list[dict]]] = [None] * len(batches)
     used_model = ""
     completed = 0
+    exhausted_event = threading.Event()
 
     def _run_deep_batch(b_idx: int, batch: list[dict]):
+        if exhausted_event.is_set():
+            return b_idx, batch, "", [], []
         local_errs: list[str] = []
+        local_fovers: list[str] = []
         prev_tail = (
             _extract_tail_context(batches[b_idx - 1][-1].get("arabic_translation", ""))
             if (b_idx > 0 and batches[b_idx - 1]) else ""
         )
         prev_ctx = _build_batch_read_only_context(batches, b_idx, lambda x: x["english"], prev_arabic_tail=prev_tail)
-        pol_res, m_lbl = _polish_unified_batch_pass2(
-            batch, active_glossary, article_brief=manual_brief, prev_context=prev_ctx,
-            system_instruction_override=ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION,
-            is_admin=use_pro_models, pinned_provider=pinned_prov,
-            error_sink=local_errs, failover_sink=failovers,
-        )
-        return b_idx, pol_res, m_lbl, local_errs
+        try:
+            pol_res, m_lbl = _polish_unified_batch_pass2(
+                batch, active_glossary, article_brief=manual_brief, prev_context=prev_ctx,
+                system_instruction_override=ADMIN_DEEP_POLISH_SYSTEM_INSTRUCTION,
+                is_admin=use_pro_models, pinned_provider=pinned_prov,
+                error_sink=local_errs, failover_sink=local_fovers,
+                propagate_exhaustion=True,
+            )
+            return b_idx, pol_res, m_lbl, local_errs, local_fovers
+        except AllProvidersExhaustedError as exc:
+            exhausted_event.set()
+            local_errs.append(str(exc))
+            return b_idx, batch, "", local_errs, local_fovers
+        except Exception as exc:
+            local_errs.append(f"[DeepPolishWorker] {exc}")
+            return b_idx, batch, "", local_errs, local_fovers
 
     max_workers = _get_effective_max_workers(len(batches))
     if max_workers <= 1 or len(batches) <= 1:
         for b_idx, batch in enumerate(batches):
-            _, pol_res, m_lbl, local_errs = _run_deep_batch(b_idx, batch)
+            _, pol_res, m_lbl, local_errs, local_fovers = _run_deep_batch(b_idx, batch)
             batch_results[b_idx] = pol_res
             if m_lbl:
                 used_model = m_lbl
+            _merge_failovers(failovers, local_fovers)
             for e in local_errs:
                 _record_error(e, errs)
             completed += 1
@@ -3655,15 +4000,19 @@ def deep_polish_admin_segments(
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futs = [executor.submit(_run_deep_batch, b_idx, batch) for b_idx, batch in enumerate(batches)]
             for fut in as_completed(futs):
-                b_idx, pol_res, m_lbl, local_errs = fut.result()
+                b_idx, pol_res, m_lbl, local_errs, local_fovers = fut.result()
                 batch_results[b_idx] = pol_res
                 if m_lbl:
                     used_model = m_lbl
+                _merge_failovers(failovers, local_fovers)
                 for e in local_errs:
                     _record_error(e, errs)
                 completed += 1
                 if on_batch_done:
                     on_batch_done(completed, len(batches), used_model)
+
+    if not used_model:
+        return {"ok": False, "error": errs[-1] if errs else "تعذّر تعميق الصياغة من مزودي الذكاء الاصطناعي."}
 
     updated_segments = []
     for b_idx, batch in enumerate(batches):
@@ -3681,7 +4030,7 @@ def deep_polish_admin_segments(
         "ok": True,
         "arabic_text": "\n\n".join(s["arabic"] for s in updated_segments if s["arabic"].strip()),
         "segments": updated_segments,
-        "model_used": used_model or "unknown",
+        "model_used": used_model,
         "elapsed": round(time.time() - t0, 2),
         "matched_glossary": compute_local_glossary_notes("\n".join(s["english"] for s in updated_segments), active_glossary),
         "audit_notes": "",
