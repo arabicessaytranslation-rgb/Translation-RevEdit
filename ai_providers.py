@@ -40,7 +40,7 @@ class TruncatedOutputError(RuntimeError):
 
 
 class ArabicPurityError(ValueError):
-    """Raised when Arabic output leaks CJK/Cyrillic, <think> tags, raw **, or untranslated English."""
+    """Raised when Arabic output leaks CJK/Cyrillic, <think> tags, or untranslated English."""
 
     def __init__(self, message: str, reason: str = ""):
         super().__init__(message)
@@ -112,12 +112,13 @@ DISCOVERY_TIMEOUT_SECONDS = 15
 DISCOVERY_TTL_SECONDS = 3600
 MODEL_QUARANTINE_SECONDS = 2700  # 45 minutes
 DEFAULT_RPM_COOLDOWN_SECONDS = 60
+DEFAULT_SERVER_TRANSIENT_COOLDOWN_SECONDS = 25
 DEFAULT_503_COOLDOWN_SECONDS = 120  # 2-minute model-wide bypass during server-side 503 spikes
 DEFAULT_RPD_COOLDOWN_SECONDS = 18000  # 5 hours
 MAX_CONSECUTIVE_429_BEFORE_RPD = 3
 MAX_CONSECUTIVE_SCHEMA_FAILURES = 3
-BUCKET_LOCK_POLL_MAX_SECONDS = 10.0
-BUCKET_LOCK_POLL_STEP_SECONDS = 0.20
+BUCKET_LOCK_POLL_MAX_SECONDS = 30.0
+BUCKET_LOCK_POLL_STEP_SECONDS = 0.25
 
 # Output caps per provider (Failure Mitigation #1)
 PROVIDER_MAX_TOKENS = {
@@ -226,13 +227,19 @@ OPENROUTER_FALLBACK_FREE_MODELS = [
 # Purity & JSON cleanup regexes (Failure Mitigations #5 & #6)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+_MD_BOLD_RE = re.compile(r"\*\*([^\*\n]+?)\*\*")
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]")
-_LATIN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){2,}")
+_LATIN_CLAUSE_RE = re.compile(r"[A-Za-z]+(?:\s+[A-Za-z]+){4,}")
 _URL_OR_EMAIL_RE = re.compile(r"https?://\S+|www\.\S+|\S+@\S+")
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
+_RETRY_HINT_RE = re.compile(
+    r"(?:retryDelay[\"']?\s*[:=]\s*[\"']?|retry\s+in\s+|try\s+again\s+in\s+)([0-9]+(?:\.[0-9]+)?\s*(?:ms|h|m|s)(?:\s*[0-9]+(?:\.[0-9]+)?\s*(?:ms|h|m|s))?)",
+    re.IGNORECASE,
+)
 _MD_LINK_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)")
 
 # Error classification signatures (Failure Mitigation #9)
+# Strictly daily/zero-quota indicators so per-minute Gemini 429 bursts stay RPM_COOLDOWN (~60s)
 _RPD_ERROR_KEYWORDS = (
     "perday",
     "generaterequestsperday",
@@ -244,8 +251,6 @@ _RPD_ERROR_KEYWORDS = (
     "10000 neurons",
     "daily free allocation",
     "free daily",
-    "exceeded your current quota",
-    "quota exceeded for metric",
     "per_day",
 )
 _OVERLOADED_503_KEYWORDS = (
@@ -256,21 +261,38 @@ _OVERLOADED_503_KEYWORDS = (
     "temporarily unavailable",
     "service unavailable",
 )
-_RPM_ERROR_KEYWORDS = (
-    "429",
+_SERVER_TRANSIENT_KEYWORDS = (
+    "500",
     "502",
     "504",
-    "500",
     "deadline_exceeded",
     "deadline expired",
+    "timeout",
+    "timed out",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "connection aborted",
+    "connection reset",
+    "remote disconnected",
+)
+_RPM_ERROR_KEYWORDS = (
+    "429",
     "rate limit",
     "rate_limit",
     "too many requests",
     "resource_exhausted",
     "tokens per minute",
     "requests per minute",
-    "timeout",
-    "timed out",
+)
+_STRICT_AUTH_KEY_KEYWORDS = (
+    "invalid api key",
+    "api_key_invalid",
+    "api key not valid",
+    "invalid authentication",
+    "invalid token",
+    "unauthorized",
+    "authentication failed",
 )
 _AUTH_ERROR_KEYWORDS = (
     "401",
@@ -303,6 +325,9 @@ _MODEL_UNAVAILABLE_KEYWORDS = (
     "workers paid",
     "upgrade your plan",
     "requires a paid",
+    "model access",
+    "not allowed to use",
+    "not available in your",
 )
 _JSON_MODE_UNSUPPORTED_KEYWORDS = (
     "json_validate_failed",
@@ -322,17 +347,22 @@ _ARABIC_DELIVERABLE_FIELDS = {
 
 
 # ==========================================
-# 3. THREAD-SAFE GLOBAL STATE, HTTP POOL & SECRETS SNAPSHOT
+# 3. THREAD-SAFE GLOBAL STATE, PER-THREAD HTTP POOL & SECRETS SNAPSHOT
 # ==========================================
-def _build_http_session() -> requests.Session:
-    sess = requests.Session()
-    adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
-    sess.mount("https://", adapter)
-    sess.mount("http://", adapter)
+_HTTP_THREAD_LOCAL = threading.local()
+
+
+def _get_http_session() -> requests.Session:
+    """Returns a per-thread requests.Session to prevent CookieJar/connection races across workers."""
+    sess = getattr(_HTTP_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _HTTP_THREAD_LOCAL.session = sess
     return sess
 
-
-_HTTP_SESSION = _build_http_session()
 
 _REGISTRY_LOCK = threading.Lock()
 _SECRETS_SNAPSHOT: dict[str, Any] = {
@@ -816,6 +846,23 @@ def _is_key_auth_invalid(provider_id: str, key_fp: str) -> bool:
     return False
 
 
+def _clear_key_auth_invalid(provider_id: str, key_fp: str) -> None:
+    """Clears stale AUTH_INVALID flags when a live audit confirms the key is valid."""
+    with _STATE_LOCK:
+        stale_sentinels = []
+        for bk, b_st in _BUCKET_STATES.items():
+            pid, kfp, mname = bk
+            if pid == provider_id and kfp == key_fp and b_st.get("state") == STATE_AUTH_INVALID:
+                if mname == "*":
+                    stale_sentinels.append(bk)
+                else:
+                    b_st["state"] = STATE_READY
+                    b_st["cooldown_until"] = 0.0
+                    b_st["last_error"] = ""
+        for bk in stale_sentinels:
+            _BUCKET_STATES.pop(bk, None)
+
+
 def _refresh_bucket_expiry_locked(b_st: dict[str, Any], now: float) -> str:
     state = b_st.get("state", STATE_READY)
     if state in (STATE_RPM_COOLDOWN, STATE_RPD_EXHAUSTED, STATE_MODEL_QUARANTINED):
@@ -913,6 +960,7 @@ def _record_bucket_cooldown(
     cooldown_seconds: float,
     err_msg: str,
     count_as_429: bool = True,
+    count_as_failure: bool = False,
 ) -> None:
     pid, _, model_name = bucket_key
     now = time.time()
@@ -924,7 +972,9 @@ def _record_bucket_cooldown(
         if count_as_429:
             b_st["consecutive_429"] = int(b_st.get("consecutive_429", 0)) + 1
 
-        escalated_rpd = is_rpd or (int(b_st.get("consecutive_429", 0)) >= MAX_CONSECUTIVE_429_BEFORE_RPD)
+        escalated_rpd = is_rpd or (
+            count_as_429 and int(b_st.get("consecutive_429", 0)) >= MAX_CONSECUTIVE_429_BEFORE_RPD
+        )
         if escalated_rpd:
             dur = max(float(cooldown_seconds or 0), float(DEFAULT_RPD_COOLDOWN_SECONDS))
             if pid == PROVIDER_CLOUDFLARE:
@@ -940,6 +990,9 @@ def _record_bucket_cooldown(
             if count_as_429:
                 pt["rpm_429"] += 1
                 mt["rpm_429"] += 1
+            elif count_as_failure:
+                pt["failed"] += 1
+                mt["failed"] += 1
 
         b_st["last_error"] = err_msg[:300]
         if err_msg:
@@ -994,9 +1047,12 @@ def _record_purity_reject(provider_id: str, err_msg: str) -> None:
 
 
 def reset_provider_cooldowns(refresh_discovery: bool = True, clear_telemetry: bool = True) -> None:
-    """Clears all RPM/RPD/Quarantine states, optionally zeroes telemetry, and refreshes live discovery."""
+    """Clears all RPM/RPD/Quarantine states, purges synthetic sentinels, and refreshes live discovery."""
     refresh_provider_registry_from_secrets()
     with _STATE_LOCK:
+        sentinel_keys = [bk for bk in _BUCKET_STATES if bk[1] == "*" or bk[2] == "*"]
+        for bk in sentinel_keys:
+            _BUCKET_STATES.pop(bk, None)
         for b_st in _BUCKET_STATES.values():
             b_st["state"] = STATE_READY
             b_st["cooldown_until"] = 0.0
@@ -1023,7 +1079,9 @@ def get_shortest_cooldown_seconds(provider_filter: Optional[list[str]] = None) -
     allowed = set(provider_filter) if provider_filter else set(get_configured_providers(include_disabled=False))
     shortest = None
     with _STATE_LOCK:
-        for (pid, _, _), b_st in _BUCKET_STATES.items():
+        for (pid, kfp, mname), b_st in _BUCKET_STATES.items():
+            if kfp == "*" or mname == "*":
+                continue
             if allowed and pid not in allowed:
                 continue
             state = _refresh_bucket_expiry_locked(b_st, now)
@@ -1227,7 +1285,7 @@ def _rank_openrouter_free_models(discovered: list[str]) -> list[str]:
 
 def _apply_adaptive_latency_order(provider_id: str, models: list[str]) -> list[str]:
     """
-    Gently demotes models that have proven slow (>14s avg) or repeatedly failing during
+    Gently demotes models that have proven slow (>15s avg) or repeatedly failing during
     this session behind faster/untested models, without thrashing on minor latency jitter.
     """
     if len(models) <= 1:
@@ -1332,6 +1390,7 @@ def _discover_cloudflare_live(force_refresh: bool = False) -> list[str]:
 
     accounts = snap.get("cloudflare_accounts") or []
     discovered: list[str] = []
+    sess = _get_http_session()
     for acc in accounts:
         aid = _sanitize_cf_account_id(acc.get("account_id", ""))
         tok = str(acc.get("api_token", "") or "").strip()
@@ -1345,7 +1404,7 @@ def _discover_cloudflare_live(force_refresh: bool = False) -> list[str]:
             + f"/client/v4/accounts/{aid}/ai/models/search"
         )
         try:
-            resp = _HTTP_SESSION.get(
+            resp = sess.get(
                 url,
                 headers={"Authorization": f"Bearer {tok}"},
                 params={
@@ -1415,11 +1474,12 @@ def _discover_openai_compat_models(
 
     discovered: list[str] = []
     url = _sanitize_url(base_url).rstrip("/") + "/models"
+    sess = _get_http_session()
     for k in keys or []:
         if not k or _is_key_auth_invalid(provider_id, _fingerprint_key(k)):
             continue
         try:
-            resp = _HTTP_SESSION.get(
+            resp = sess.get(
                 url,
                 headers={"Authorization": f"Bearer {k}"},
                 timeout=DISCOVERY_TIMEOUT_SECONDS,
@@ -1556,6 +1616,17 @@ def _parse_duration_to_seconds(raw: Any) -> float:
     return max(0.0, total) if matched else 0.0
 
 
+def _parse_retry_delay_from_error(err_msg: str) -> float:
+    """Extracts server retry hints like Gemini's retryDelay='42s' or 'Please retry in 35.2s'."""
+    if not err_msg:
+        return 0.0
+    m = _RETRY_HINT_RE.search(str(err_msg))
+    if not m:
+        return 0.0
+    secs = _parse_duration_to_seconds(m.group(1))
+    return min(secs, 3600.0) if secs > 0 else 0.0
+
+
 def _apply_proactive_rate_headers(
     bucket_key: tuple[str, str, str],
     headers: dict[str, Any],
@@ -1667,8 +1738,14 @@ def _strip_reasoning_and_fences(raw_text: str) -> str:
     return text
 
 
+def _strip_md_bold(text: str) -> str:
+    if not text or "**" not in text:
+        return text
+    return _MD_BOLD_RE.sub(r"\1", text).replace("**", "")
+
+
 def _coerce_schema_types(obj: Any) -> Any:
-    """Coerces stringified integer IDs ('1' -> 1) and ensures table cell arrays contain strings."""
+    """Coerces stringified integer IDs ('1' -> 1), strips raw '**' on Arabic fields, and normalizes table cells."""
     if isinstance(obj, list):
         return [_coerce_schema_types(x) for x in obj]
     if isinstance(obj, dict):
@@ -1678,7 +1755,9 @@ def _coerce_schema_types(obj: Any) -> Any:
                 m = re.search(r"-?\d+", v.strip())
                 out[k] = int(m.group(0)) if m else v
             elif k == "cells" and isinstance(v, list):
-                out[k] = ["" if c is None else str(c) for c in v]
+                out[k] = ["" if c is None else _strip_md_bold(str(c)) for c in v]
+            elif k in _ARABIC_DELIVERABLE_FIELDS and isinstance(v, str):
+                out[k] = _strip_md_bold(v)
             else:
                 out[k] = _coerce_schema_types(v)
         return out
@@ -1692,26 +1771,41 @@ def _extract_and_validate_json(raw_text: str, schema_type: Type[BaseModel]) -> d
 
     try:
         parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            coerced = _coerce_schema_types(parsed)
+            validated = schema_type.model_validate(coerced)
+            return validated.model_dump()
     except Exception:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if match:
-            parsed = json.loads(match.group(0))
-        else:
-            raise ValueError("Model response did not contain a valid JSON object.")
+        pass
 
-    if not isinstance(parsed, dict):
-        raise ValueError("Model returned non-object JSON payload.")
+    decoder = json.JSONDecoder()
+    first_validation_err: Optional[Exception] = None
+    pos = cleaned.find("{")
+    while pos != -1:
+        try:
+            cand, _ = decoder.raw_decode(cleaned, pos)
+            if isinstance(cand, dict):
+                try:
+                    coerced = _coerce_schema_types(cand)
+                    validated = schema_type.model_validate(coerced)
+                    return validated.model_dump()
+                except Exception as val_err:
+                    if first_validation_err is None:
+                        first_validation_err = val_err
+        except Exception:
+            pass
+        pos = cleaned.find("{", pos + 1)
 
-    coerced = _coerce_schema_types(parsed)
-    validated = schema_type.model_validate(coerced)
-    return validated.model_dump()
+    if first_validation_err is not None:
+        raise first_validation_err
+    raise ValueError("Model response did not contain a valid JSON object.")
 
 
 def check_arabic_purity(parsed_payload: Any, allow_raw_english: bool = False) -> tuple[bool, str]:
     """
     Validates all Arabic deliverable strings inside a parsed response (Failure Mitigation #6).
-    Rejects CJK/Japanese/Hangul/Cyrillic characters, <think> tags, raw Markdown '**',
-    or untranslated English clauses (3+ consecutive Latin words).
+    Rejects CJK/Japanese/Hangul/Cyrillic characters, <think> tags, or untranslated
+    English clauses (5+ consecutive Latin words).
     """
     def _inspect_str(text: str, field_name: str) -> tuple[bool, str]:
         s = str(text or "")
@@ -1721,12 +1815,10 @@ def check_arabic_purity(parsed_payload: Any, allow_raw_english: bool = False) ->
             return False, f"Foreign CJK/Cyrillic script detected in '{field_name}'"
         if "<think" in s.lower() or "</think>" in s.lower():
             return False, f"Reasoning <think> tag leaked in '{field_name}'"
-        if "**" in s:
-            return False, f"Raw Markdown '**' leaked in '{field_name}'"
         if not allow_raw_english:
             scrubbed = _URL_OR_EMAIL_RE.sub(" ", s)
             runs = _LATIN_CLAUSE_RE.findall(scrubbed)
-            if any(len(re.sub(r"\s+", "", r)) >= 12 for r in runs):
+            if any(len(re.sub(r"\s+", "", r)) >= 24 for r in runs):
                 return False, f"Untranslated English clause leaked in '{field_name}'"
         return True, ""
 
@@ -1764,10 +1856,12 @@ def check_arabic_purity(parsed_payload: Any, allow_raw_english: bool = False) ->
 
 def _classify_error(provider_id: str, status_code: Optional[int], err_msg: str) -> str:
     low = (err_msg or "").lower()
-    if status_code in (401, 403) or any(k in low for k in _AUTH_ERROR_KEYWORDS):
+    if status_code == 401 or any(k in low for k in _STRICT_AUTH_KEY_KEYWORDS):
         return STATE_AUTH_INVALID
     if status_code in (404, 410) or any(k in low for k in _MODEL_UNAVAILABLE_KEYWORDS):
         return STATE_MODEL_QUARANTINED
+    if status_code == 403 or any(k in low for k in _AUTH_ERROR_KEYWORDS):
+        return STATE_AUTH_INVALID
     if provider_id == PROVIDER_CLOUDFLARE and (
         status_code == 429 or any(k in low for k in ("10000 neurons", "daily free allocation", "neurons", "quota"))
     ):
@@ -1776,8 +1870,10 @@ def _classify_error(provider_id: str, status_code: Optional[int], err_msg: str) 
         return STATE_RPD_EXHAUSTED
     if status_code == 503 or any(k in low for k in _OVERLOADED_503_KEYWORDS):
         return "OVERLOADED_503"
-    if status_code in (429, 500, 502, 504) or any(k in low for k in _RPM_ERROR_KEYWORDS):
+    if status_code == 429 or any(k in low for k in _RPM_ERROR_KEYWORDS):
         return STATE_RPM_COOLDOWN
+    if status_code in (500, 502, 504) or any(k in low for k in _SERVER_TRANSIENT_KEYWORDS):
+        return "SERVER_TRANSIENT"
     return "TRANSIENT"
 
 
@@ -1944,6 +2040,7 @@ def _invoke_openai_compat_bucket(
             groq_reasoning_mode = "gpt_oss_low"
 
     last_resp_text = ""
+    sess = _get_http_session()
 
     for _ in range(3):
         payload: dict[str, Any] = {
@@ -1960,7 +2057,7 @@ def _invoke_openai_compat_bucket(
             payload["reasoning_effort"] = "low"
             payload["include_reasoning"] = False
 
-        resp = _HTTP_SESSION.post(url, headers=headers, json=payload, timeout=max(10.0, float(call_timeout_s)))
+        resp = sess.post(url, headers=headers, json=payload, timeout=max(10.0, float(call_timeout_s)))
         retry_hdr_s = _apply_proactive_rate_headers(bucket_key, dict(resp.headers), estimated_tokens, resp.status_code)
 
         if resp.status_code == 200:
@@ -2009,10 +2106,25 @@ def _invoke_openai_compat_bucket(
 # ==========================================
 # 9. BUCKET CANDIDATE BUILDER & CONCURRENCY SEMAPHORE
 # ==========================================
+def _next_provider_offsets(provider_order: list[str]) -> dict[str, int]:
+    """Advances round-robin key rotation once per call (not per retry hop)."""
+    offsets: dict[str, int] = {}
+    for pid in provider_order:
+        creds = _get_provider_credentials(pid)
+        if not creds:
+            continue
+        with _STATE_LOCK:
+            cur = _PROVIDER_CURSOR.get(pid, 0)
+            _PROVIDER_CURSOR[pid] = (cur + 1) % max(len(creds), 1)
+        offsets[pid] = cur % len(creds)
+    return offsets
+
+
 def _build_candidate_buckets(
     provider_order: list[str],
     is_admin: bool = False,
     exclude_model_signature: str = "",
+    provider_offsets: Optional[dict[str, int]] = None,
 ) -> list[dict[str, Any]]:
     """Harvests ALL independent (provider, key_fp, model) buckets with adaptive latency ordering."""
     candidates: list[dict[str, Any]] = []
@@ -2028,9 +2140,13 @@ def _build_candidate_buckets(
             continue
         models = _apply_adaptive_latency_order(pid, models)
 
-        with _STATE_LOCK:
-            cur = _PROVIDER_CURSOR.get(pid, 0)
-            _PROVIDER_CURSOR[pid] = (cur + 1) % max(len(creds), 1)
+        if provider_offsets is not None:
+            cur = int(provider_offsets.get(pid, 0)) % len(creds)
+        else:
+            with _STATE_LOCK:
+                cur = _PROVIDER_CURSOR.get(pid, 0)
+                _PROVIDER_CURSOR[pid] = (cur + 1) % max(len(creds), 1)
+            cur = cur % len(creds)
         rotated_creds = creds[cur:] + creds[:cur]
 
         for model_name in models:
@@ -2116,28 +2232,39 @@ def call_structured_ai(
 
     t_start = time.time()
     est_tokens = _estimate_prompt_tokens(system_instruction, static_prefix, user_content)
+    provider_offsets = _next_provider_offsets(provider_order)
     tried_buckets: set[tuple[str, str, str]] = set()
     refreshed_providers: set[str] = set()
     local_errors: list[str] = []
     hops_used = 0
+    hops_by_provider: dict[str, int] = {}
+    saw_purity_error = False
+    saw_non_purity_error = False
     initial_provider = provider_order[0]
+
     max_keys_in_pool = max((len(_get_provider_credentials(p)) for p in provider_order), default=1)
-    eff_max_hops = max(int(max_hops or 8), max_keys_in_pool + 5)
+    per_provider_soft_cap = max(3, min(max_keys_in_pool, 4)) if len(provider_order) > 1 else max(int(max_hops or 8), max_keys_in_pool + 5)
+    eff_max_hops = max(int(max_hops or 8), len(provider_order) * per_provider_soft_cap + 2)
 
     while hops_used < eff_max_hops and (time.time() - t_start) < max_wall_seconds:
         candidates = _build_candidate_buckets(
             provider_order,
             is_admin=is_admin,
             exclude_model_signature=exclude_model_signature,
+            provider_offsets=provider_offsets,
         )
         if not candidates:
             break
 
         chosen = None
         saw_busy_ready = False
+
+        # Pass A: respect per-provider soft cap so fallback providers always get a turn
         for cand in candidates:
             bk = cand["bucket_key"]
             if bk in tried_buckets:
+                continue
+            if hops_by_provider.get(cand["provider_id"], 0) >= per_provider_soft_cap:
                 continue
             status = _try_acquire_bucket(bk)
             if status == "ACQUIRED":
@@ -2146,11 +2273,26 @@ def call_structured_ai(
             if status == "BUSY":
                 saw_busy_ready = True
 
+        # Pass B: if no uncapped provider is available, allow remaining untried buckets
+        if chosen is None and not saw_busy_ready:
+            for cand in candidates:
+                bk = cand["bucket_key"]
+                if bk in tried_buckets:
+                    continue
+                status = _try_acquire_bucket(bk)
+                if status == "ACQUIRED":
+                    chosen = cand
+                    break
+                if status == "BUSY":
+                    saw_busy_ready = True
+
         if chosen is None:
             if saw_busy_ready:
+                remaining_for_poll = (max_wall_seconds - (time.time() - t_start)) - 5.0
+                poll_budget = min(BUCKET_LOCK_POLL_MAX_SECONDS, max(2.0, remaining_for_poll))
                 poll_start = time.time()
                 while (
-                    (time.time() - poll_start) < BUCKET_LOCK_POLL_MAX_SECONDS
+                    (time.time() - poll_start) < poll_budget
                     and (time.time() - t_start) < max_wall_seconds
                 ):
                     time.sleep(BUCKET_LOCK_POLL_STEP_SECONDS)
@@ -2173,6 +2315,7 @@ def call_structured_ai(
         label = format_model_label(pid, model_name)
         tried_buckets.add(bk)
         hops_used += 1
+        hops_by_provider[pid] = hops_by_provider.get(pid, 0) + 1
         call_t0 = time.time()
         remaining_wall = max_wall_seconds - (call_t0 - t_start)
         prov_timeout = (
@@ -2229,6 +2372,7 @@ def call_structured_ai(
             raise
 
         except ArabicPurityError as pe:
+            saw_purity_error = True
             err_text = str(pe)
             _record_purity_reject(pid, err_text)
             local_errors.append(err_text)
@@ -2236,9 +2380,12 @@ def call_structured_ai(
                 error_sink.append(err_text)
 
         except Exception as exc:
+            saw_non_purity_error = True
             err_str = str(exc)
             status_code = getattr(exc, "status_code", None)
             retry_after_s = float(getattr(exc, "retry_after_s", 0.0) or 0.0)
+            if retry_after_s <= 0.0:
+                retry_after_s = _parse_retry_delay_from_error(err_str)
             formatted_err = f"{label}: {err_str}"
             local_errors.append(formatted_err)
             if error_sink is not None:
@@ -2262,12 +2409,25 @@ def call_structured_ai(
                 _record_model_overloaded_all_keys(pid, model_name, cooldown_seconds=wait_s, err_msg=err_str)
             elif err_kind == STATE_RPM_COOLDOWN:
                 wait_s = retry_after_s if retry_after_s > 0 else DEFAULT_RPM_COOLDOWN_SECONDS
-                _record_bucket_cooldown(bk, is_rpd=False, cooldown_seconds=wait_s, err_msg=err_str)
+                _record_bucket_cooldown(bk, is_rpd=False, cooldown_seconds=wait_s, err_msg=err_str, count_as_429=True)
+            elif err_kind == "SERVER_TRANSIENT":
+                wait_s = retry_after_s if retry_after_s > 0 else DEFAULT_SERVER_TRANSIENT_COOLDOWN_SECONDS
+                _record_bucket_cooldown(
+                    bk,
+                    is_rpd=False,
+                    cooldown_seconds=wait_s,
+                    err_msg=err_str,
+                    count_as_429=False,
+                    count_as_failure=True,
+                )
             else:
                 _record_bucket_schema_failure(bk, err_str)
 
         finally:
             _release_bucket(bk)
+
+    if saw_purity_error and not saw_non_purity_error and local_errors:
+        raise ArabicPurityError(local_errors[-1], reason="Purity checks rejected all attempted outputs.")
 
     shortest_cd = get_shortest_cooldown_seconds(provider_order)
     if shortest_cd >= 3600:
@@ -2499,8 +2659,9 @@ def _audit_upload_probe_file(api_key: str, timeout_s: int = 15) -> tuple[str, st
         "X-Goog-Upload-Header-Content-Type": "text/plain",
         "Content-Type": "application/json",
     }
+    sess = _get_http_session()
     try:
-        r1 = _HTTP_SESSION.post(
+        r1 = sess.post(
             start_url,
             headers=start_headers,
             json={"file": {"display_name": "ai_lab_project_probe.txt"}},
@@ -2513,7 +2674,7 @@ def _audit_upload_probe_file(api_key: str, timeout_s: int = 15) -> tuple[str, st
         if not upload_url:
             return "", "Probe missing upload URL"
 
-        r2 = _HTTP_SESSION.post(
+        r2 = sess.post(
             upload_url,
             headers={
                 "Content-Length": str(len(probe_bytes)),
@@ -2540,7 +2701,7 @@ def _audit_can_read_probe_file(api_key: str, file_name: str, timeout_s: int = 12
     clean_name = str(file_name or "").lstrip("/")
     url = f"{GEMINI_REST_BASE_URL}/v1beta/{clean_name}"
     try:
-        resp = _HTTP_SESSION.get(url, headers={"x-goog-api-key": api_key}, timeout=timeout_s)
+        resp = _get_http_session().get(url, headers={"x-goog-api-key": api_key}, timeout=timeout_s)
         return resp.status_code == 200, resp.status_code
     except Exception:
         return False, 0
@@ -2552,7 +2713,7 @@ def _audit_delete_probe_file(api_key: str, file_name: str, timeout_s: int = 12) 
     clean_name = str(file_name or "").lstrip("/")
     url = f"{GEMINI_REST_BASE_URL}/v1beta/{clean_name}"
     try:
-        _HTTP_SESSION.delete(url, headers={"x-goog-api-key": api_key}, timeout=timeout_s)
+        _get_http_session().delete(url, headers={"x-goog-api-key": api_key}, timeout=timeout_s)
     except Exception:
         pass
 
@@ -2583,6 +2744,7 @@ def run_gemini_key_health_and_project_audit(
 
     records: list[dict[str, Any]] = []
     valid_indices: list[int] = []
+    sess = _get_http_session()
 
     for idx, key in enumerate(raw_keys, start=1):
         kfp = _fingerprint_key(key)
@@ -2604,7 +2766,7 @@ def run_gemini_key_health_and_project_audit(
         }
 
         try:
-            r_mod = _HTTP_SESSION.get(
+            r_mod = sess.get(
                 f"{GEMINI_REST_BASE_URL}/v1beta/models",
                 headers={"x-goog-api-key": key},
                 timeout=DISCOVERY_TIMEOUT_SECONDS,
@@ -2621,7 +2783,6 @@ def run_gemini_key_health_and_project_audit(
                 rec["auth_ok"] = True
                 rec["models_count"] = len(ranked_flash)
                 rec["flash_models"] = len(ranked_flash)
-                valid_indices.append(idx - 1)
 
                 if run_live_ping:
                     lite_models = [m for m in ranked_flash if "lite" in m.lower()]
@@ -2629,7 +2790,7 @@ def run_gemini_key_health_and_project_audit(
                     rec["ping_model"] = ping_model
                     t0 = time.time()
                     try:
-                        r_ping = _HTTP_SESSION.post(
+                        r_ping = sess.post(
                             f"{GEMINI_REST_BASE_URL}/v1beta/models/{ping_model}:generateContent",
                             headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                             json={
@@ -2658,6 +2819,7 @@ def run_gemini_key_health_and_project_audit(
                             rec["ping_badge"] = "🟠 503 Busy"
                             rec["notes"] = f"503 High Demand ({ping_model})"
                         elif r_ping.status_code in (401, 403):
+                            rec["auth_ok"] = False
                             rec["ping_status"] = "DENIED"
                             rec["ping_badge"] = "🔑 Denied"
                             rec["notes"] = f"HTTP {r_ping.status_code} ({ping_model})"
@@ -2675,6 +2837,10 @@ def run_gemini_key_health_and_project_audit(
                     rec["ping_status"] = "AUTH_OK"
                     rec["ping_badge"] = "🟢 Auth OK"
                     rec["notes"] = f"{len(ranked_flash)} Flash models"
+
+                if rec["auth_ok"]:
+                    _clear_key_auth_invalid(PROVIDER_GEMINI, kfp)
+                    valid_indices.append(idx - 1)
             else:
                 rec["ping_status"] = "INVALID"
                 rec["ping_badge"] = "🔑 Invalid Key"
@@ -2784,6 +2950,7 @@ def run_all_providers_key_audit(
     """
     snap = refresh_provider_registry_from_secrets()
     checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    sess = _get_http_session()
 
     # 1. Gemini audit
     gemini_audit = run_gemini_key_health_and_project_audit(
@@ -2813,7 +2980,7 @@ def run_all_providers_key_audit(
             "notes": "",
         }
         try:
-            r_mod = _HTTP_SESSION.get(
+            r_mod = sess.get(
                 _sanitize_url(GROQ_BASE_URL) + "/models",
                 headers={"Authorization": f"Bearer {gkey}"},
                 timeout=DISCOVERY_TIMEOUT_SECONDS,
@@ -2828,7 +2995,6 @@ def run_all_providers_key_audit(
                 ranked = _rank_groq_models(eligible)
                 rec["auth_ok"] = True
                 rec["models_count"] = len(ranked)
-                groq_valid += 1
 
                 if run_live_ping:
                     fast_cands = [m for m in ranked if "20b" in m.lower() or "qwen3.8" in m.lower()]
@@ -2846,7 +3012,7 @@ def run_all_providers_key_audit(
                         payload["reasoning_effort"] = "low"
                         payload["include_reasoning"] = False
                     t0 = time.time()
-                    r_ping = _HTTP_SESSION.post(
+                    r_ping = sess.post(
                         _sanitize_url(GROQ_BASE_URL) + "/chat/completions",
                         headers={"Authorization": f"Bearer {gkey}", "Content-Type": "application/json"},
                         json=payload,
@@ -2862,6 +3028,7 @@ def run_all_providers_key_audit(
                         rec["ping_badge"] = "⏳ 429 Limit"
                         rec["notes"] = f"429 TPM/RPD ({ping_model})"
                     elif r_ping.status_code in (401, 403):
+                        rec["auth_ok"] = False
                         rec["ping_status"] = "DENIED"
                         rec["ping_badge"] = "🔑 Denied"
                         rec["notes"] = f"HTTP {r_ping.status_code}"
@@ -2874,6 +3041,10 @@ def run_all_providers_key_audit(
                     rec["ping_status"] = "AUTH_OK"
                     rec["ping_badge"] = "🟢 Auth OK"
                     rec["notes"] = f"{len(ranked)} eligible models"
+
+                if rec["auth_ok"]:
+                    _clear_key_auth_invalid(PROVIDER_GROQ, kfp)
+                    groq_valid += 1
             else:
                 rec["ping_status"] = "INVALID"
                 rec["ping_badge"] = "🔑 Invalid Key"
@@ -2919,7 +3090,7 @@ def run_all_providers_key_audit(
         }
         try:
             search_url = _HTTPS_SCHEME + CLOUDFLARE_API_HOST + f"/client/v4/accounts/{aid}/ai/models/search"
-            r_mod = _HTTP_SESSION.get(
+            r_mod = sess.get(
                 search_url,
                 headers={"Authorization": f"Bearer {tok}"},
                 params={
@@ -2944,14 +3115,13 @@ def run_all_providers_key_audit(
                 ranked = _rank_cloudflare_models(eligible)
                 rec["auth_ok"] = True
                 rec["models_count"] = len(ranked)
-                cf_valid += 1
 
                 if run_live_ping:
                     ping_model = ranked[0] if ranked else CLOUDFLARE_FALLBACK_MODELS[0]
                     rec["ping_model"] = ping_model
                     chat_url = _HTTPS_SCHEME + CLOUDFLARE_API_HOST + f"/client/v4/accounts/{aid}/ai/v1/chat/completions"
                     t0 = time.time()
-                    r_ping = _HTTP_SESSION.post(
+                    r_ping = sess.post(
                         chat_url,
                         headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
                         json={
@@ -2977,6 +3147,7 @@ def run_all_providers_key_audit(
                         rec["ping_badge"] = "🟠 410 Gone"
                         rec["notes"] = f"410 Deprecated ({short_m})"
                     elif r_ping.status_code in (401, 403):
+                        rec["auth_ok"] = False
                         rec["ping_status"] = "DENIED"
                         rec["ping_badge"] = "🔑 Denied"
                         rec["notes"] = f"HTTP {r_ping.status_code}"
@@ -2989,6 +3160,10 @@ def run_all_providers_key_audit(
                     rec["ping_status"] = "AUTH_OK"
                     rec["ping_badge"] = "🟢 Auth OK"
                     rec["notes"] = f"{len(ranked)} live text models"
+
+                if rec["auth_ok"]:
+                    _clear_key_auth_invalid(PROVIDER_CLOUDFLARE, kfp)
+                    cf_valid += 1
             else:
                 rec["ping_status"] = "INVALID"
                 rec["ping_badge"] = "🔑 Invalid Token"
